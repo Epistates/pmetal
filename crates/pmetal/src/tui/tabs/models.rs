@@ -17,11 +17,13 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Cell, Paragraph, Row, ScrollbarState, TableState, Widget, Wrap};
 
 use crate::tui::tabs::custom_dirs::CustomDirs;
+use crate::tui::mouse::{DividerId, HitTarget, PaneId, ScrollTarget, TableTarget, publish};
 use crate::tui::tabs::{
-    kv_line, panel_block, render_panel, render_table_with_scrollbar, table_next, table_prev,
+    kv_line, panel_block, render_panel, render_table_interactive, table_next, table_prev,
     table_row_style, table_select,
 };
-use crate::tui::theme::THEME;
+use crate::tui::theme::theme;
+use crate::tui::widgets::profile_strip_line;
 
 /// A cached model entry.
 #[derive(Debug, Clone)]
@@ -371,12 +373,46 @@ impl Default for ModelsTab {
 
 impl Widget for &mut ModelsTab {
     fn render(self, area: Rect, buf: &mut Buffer) {
+        self.render_with_split(area, buf, 55);
+    }
+}
+
+impl ModelsTab {
+    pub fn render_with_split(&mut self, area: Rect, buf: &mut Buffer, split_pct: u16) {
+        let pct = split_pct.clamp(25, 75);
         let [table_area, detail_area] =
-            Layout::horizontal([Constraint::Percentage(55), Constraint::Percentage(45)])
+            Layout::horizontal([Constraint::Percentage(pct), Constraint::Percentage(100 - pct)])
                 .areas(area);
 
         self.render_table(table_area, buf);
         self.render_detail(detail_area, buf);
+        publish(
+            Rect::new(table_area.right().saturating_sub(1), area.y, 2, area.height),
+            HitTarget::Divider {
+                id: DividerId::ModelsSplit,
+                vertical: true,
+            },
+        );
+    }
+
+    pub fn select_row(&mut self, row: usize) {
+        let count = self.filtered_models().len();
+        if row < count {
+            table_select(
+                &mut self.table_state,
+                &mut self.scrollbar_state,
+                count,
+                Some(row),
+            );
+        }
+    }
+
+    pub fn scroll_to_offset(&mut self, offset: usize) {
+        let count = self.filtered_models().len();
+        if count > 0 {
+            let max = count.saturating_sub(1);
+            *self.table_state.offset_mut() = offset.min(max);
+        }
     }
 }
 
@@ -384,9 +420,9 @@ impl Widget for &mut ModelsTab {
 /// and each is also spelled out.
 pub fn fit_style(level: pmetal_hub::FitLevel) -> Style {
     match level {
-        pmetal_hub::FitLevel::Fits => THEME.text_success,
-        pmetal_hub::FitLevel::Tight => THEME.text_warning,
-        pmetal_hub::FitLevel::TooLarge => THEME.text_error,
+        pmetal_hub::FitLevel::Fits => theme().text_success,
+        pmetal_hub::FitLevel::Tight => theme().text_warning,
+        pmetal_hub::FitLevel::TooLarge => theme().text_error,
     }
 }
 
@@ -401,7 +437,7 @@ impl ModelsTab {
 
         if self.loading && self.models.is_empty() {
             Paragraph::new("\n  Scanning the model directories...")
-                .style(THEME.text_muted)
+                .style(theme().text_muted)
                 .block(block)
                 .render(area, buf);
             return;
@@ -414,14 +450,14 @@ impl ModelsTab {
             } else {
                 "\n  No models match the filter."
             })
-            .style(THEME.text_muted)
+            .style(theme().text_muted)
             .block(block)
             .render(area, buf);
             return;
         }
 
         let header = Row::new(vec!["Model", "Size", "Arch / Base", "Fit", "Source"])
-            .style(THEME.table_header)
+            .style(theme().table_header)
             .height(1);
 
         let rows: Vec<Row<'_>> = filtered
@@ -429,7 +465,7 @@ impl ModelsTab {
             .enumerate()
             .map(|(i, model)| {
                 let source_cell = match &model.source {
-                    ModelSource::Trained => Cell::new("Trained").style(THEME.text_success),
+                    ModelSource::Trained => Cell::new("Trained").style(theme().text_success),
                     ModelSource::HfCache => Cell::new("HF Cache"),
                     ModelSource::Custom(_) => Cell::new("Custom"),
                 };
@@ -459,7 +495,8 @@ impl ModelsTab {
             })
             .collect();
 
-        render_table_with_scrollbar(
+        publish(area, HitTarget::Pane(PaneId::ModelsTable));
+        render_table_interactive(
             rows,
             header,
             [
@@ -474,15 +511,17 @@ impl ModelsTab {
             buf,
             &mut self.table_state,
             &mut self.scrollbar_state,
+            Some((TableTarget::Models, ScrollTarget::ModelsTable)),
         );
     }
 
     fn render_detail(&self, area: Rect, buf: &mut Buffer) {
+        publish(area, HitTarget::Pane(PaneId::ModelsDetail));
         let inner = render_panel(" Details ", area, buf);
 
         let Some(model) = self.selected_model() else {
             Paragraph::new("Select a model to view details")
-                .style(THEME.text_muted)
+                .style(theme().text_muted)
                 .render(inner, buf);
             return;
         };
@@ -494,19 +533,19 @@ impl ModelsTab {
         };
 
         let mut lines = vec![
-            kv_line("ID:", 9, model.id.clone(), THEME.kv_value),
-            kv_line("Size:", 9, model.size_display(), THEME.kv_value),
-            kv_line("Source:", 9, source_label, THEME.text_dim),
-            kv_line("Path:", 9, model.path.display().to_string(), THEME.text_dim),
+            kv_line("ID:", 9, model.id.clone(), theme().kv_value),
+            kv_line("Size:", 9, model.size_display(), theme().kv_value),
+            kv_line("Source:", 9, source_label, theme().text_dim),
+            kv_line("Path:", 9, model.path.display().to_string(), theme().text_dim),
         ];
         if let Some(arch) = &model.architecture {
-            lines.push(kv_line("Arch:", 9, arch.clone(), THEME.kv_value));
+            lines.push(kv_line("Arch:", 9, arch.clone(), theme().kv_value));
         }
         if model.profile.category != pmetal_core::ModelCategory::Unknown {
             let cat_style = if model.profile.category == pmetal_core::ModelCategory::Refused {
-                THEME.text_error
+                theme().text_error
             } else {
-                THEME.kv_value
+                theme().kv_value
             };
             lines.push(kv_line(
                 "Family:",
@@ -515,55 +554,77 @@ impl ModelsTab {
                 cat_style,
             ));
             if let Some(reason) = &model.profile.unsupported_reason {
-                lines.push(kv_line("Status:", 9, reason.clone(), THEME.text_error));
+                lines.push(kv_line("Status:", 9, reason.clone(), theme().text_error));
             }
         }
         if let Some(params) = &model.params {
-            lines.push(kv_line("Params:", 9, params.clone(), THEME.kv_value));
+            lines.push(kv_line("Params:", 9, params.clone(), theme().kv_value));
         }
         if let Some(quant) = &model.quantization {
-            lines.push(kv_line("Format:", 9, quant.clone(), THEME.kv_value));
+            lines.push(kv_line("Format:", 9, quant.clone(), theme().kv_value));
         }
         if let Some(base) = &model.base_model {
-            lines.push(kv_line("Base:", 9, base.clone(), THEME.kv_value));
+            lines.push(kv_line("Base:", 9, base.clone(), theme().kv_value));
         }
+        // Wave 0 capability chips + contextual launch actions.
+        let chips = crate::tui::widgets::capability_chips(&model.profile);
+        if !chips.is_empty() {
+            lines.push(Line::from(""));
+            lines.push(profile_strip_line(&model.profile, inner.width as usize));
+        }
+        let mut actions: Vec<&str> = Vec::new();
+        if pmetal_core::profile_matches_accepts(&model.profile, Some("any_chat")) {
+            actions.push("i chat");
+        }
+        if pmetal_core::profile_matches_accepts(&model.profile, Some("causal_or_vlm")) {
+            actions.push("t train");
+            actions.push("s distill");
+        }
+        if model.is_adapter() {
+            actions.push("f fuse");
+        }
+        actions.push("v verify");
+        lines.push(Line::from(vec![
+            Span::styled("Actions: ", theme().kv_key),
+            Span::styled(actions.join("  "), theme().footer_key),
+        ]));
         lines.push(Line::from(""));
         lines.push(kv_line(
             "Modified:",
             9,
             model.modified.clone(),
-            THEME.text_dim,
+            theme().text_dim,
         ));
 
         // Fit estimation section
         if let Some(fit) = &model.fit_estimate {
             lines.push(Line::from(""));
-            lines.push(Line::from(Span::styled("--- Memory Fit ---", THEME.kv_key)));
+            lines.push(Line::from(Span::styled("--- Memory Fit ---", theme().kv_key)));
             lines.push(Line::from(vec![
-                Span::styled(format!("{:<9}", "Status:"), THEME.kv_key),
+                Span::styled(format!("{:<9}", "Status:"), theme().kv_key),
                 Span::styled(fit.fit_level.label(), fit_style(fit.fit_level)),
                 Span::styled(
                     format!(
                         " ({:.0}% of {:.0}GB)",
                         fit.utilization_pct, fit.available_gb
                     ),
-                    THEME.text_dim,
+                    theme().text_dim,
                 ),
             ]));
             lines.push(Line::from(vec![
-                Span::styled(format!("{:<9}", "Weights:"), THEME.kv_key),
-                Span::styled(format!("{:.1} GB", fit.weights_gb), THEME.kv_value),
-                Span::styled("  KV: ", THEME.kv_key),
-                Span::styled(format!("{:.1} GB", fit.kv_cache_gb), THEME.kv_value),
+                Span::styled(format!("{:<9}", "Weights:"), theme().kv_key),
+                Span::styled(format!("{:.1} GB", fit.weights_gb), theme().kv_value),
+                Span::styled("  KV: ", theme().kv_key),
+                Span::styled(format!("{:.1} GB", fit.kv_cache_gb), theme().kv_value),
             ]));
             lines.push(kv_line(
                 "Decode:",
                 9,
                 format!("~{:.0} tok/s", fit.estimated_tps),
-                THEME.kv_value,
+                theme().kv_value,
             ));
             lines.push(Line::from(vec![
-                Span::styled(format!("{:<9}", "Train:"), THEME.kv_key),
+                Span::styled(format!("{:<9}", "Train:"), theme().kv_key),
                 Span::styled(
                     format!("{:.1} GB", fit.training_memory_gb),
                     fit_style(fit.training_fit),
@@ -574,17 +635,17 @@ impl ModelsTab {
                         fit.training_fit.label(),
                         fit.recommended_batch_size
                     ),
-                    THEME.text_dim,
+                    theme().text_dim,
                 ),
             ]));
             for note in &fit.notes {
-                lines.push(Line::from(Span::styled(note.as_str(), THEME.text_muted)));
+                lines.push(Line::from(Span::styled(note.as_str(), theme().text_muted)));
             }
         } else if self.device_spec.is_none() {
             lines.push(Line::from(""));
             lines.push(Line::from(Span::styled(
                 "No GPU was found, so memory fit is not estimated.",
-                THEME.text_muted,
+                theme().text_muted,
             )));
         }
 

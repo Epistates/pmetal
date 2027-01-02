@@ -327,7 +327,15 @@ impl App {
                     } else {
                         text.trim().to_string()
                     };
-                    self.push_overlay(Modal::info(title, body));
+                    if title == "Doctor" {
+                        self.plugins.set_doctor_report(body);
+                        self.notify("Doctor checks complete");
+                    } else if title == "Cluster Status" || title == "Cluster Preview" {
+                        self.cluster.set_report(title.clone(), body);
+                        self.notify(format!("{title} updated"));
+                    } else {
+                        self.push_overlay(Modal::info(title, body));
+                    }
                 }
                 Owner::Tab(_) => {}
             },
@@ -1172,6 +1180,73 @@ impl App {
             Owner::Report(format!("Validate {}", ds.name)),
             ("Validate", "Validating Dataset"),
             format!("Validating {}...", ds.name),
+        );
+    }
+
+    pub(crate) fn run_dataset_formats(&mut self) {
+        let plan = LaunchPlan {
+            subcommand: "dataset".to_string(),
+            argv: vec!["formats".to_string()],
+            ..LaunchPlan::default()
+        };
+        self.launch_background(
+            plan,
+            Owner::Report("Dataset Formats".to_string()),
+            ("Formats", "Dataset Formats"),
+            "Loading supported dataset formats and templates...".to_string(),
+        );
+    }
+
+    pub(crate) fn run_active_dataset_op(&mut self) {
+        let Some((op, result)) = self.datasets.active_op_plan() else {
+            return;
+        };
+        let plan = match result {
+            Ok(plan) => plan,
+            Err(issues) => {
+                let body = issues
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                self.push_overlay(Modal::error(format!("Invalid {}", op.title()), body));
+                return;
+            }
+        };
+        self.datasets.close_op();
+        self.launch_background(
+            plan,
+            Owner::Report(format!("Dataset {}", op.report_label())),
+            (op.report_label(), op.title()),
+            format!("Running {}...", op.title()),
+        );
+    }
+
+    pub(crate) fn run_cluster_report(&mut self, argv: Vec<String>, title: &str) {
+        let plan = LaunchPlan {
+            subcommand: "cluster".to_string(),
+            argv,
+            ..LaunchPlan::default()
+        };
+        self.launch_background(
+            plan,
+            Owner::Report(title.to_string()),
+            (title, title),
+            format!("Running {title}..."),
+        );
+    }
+
+    pub(crate) fn run_doctor_report(&mut self) {
+        let plan = LaunchPlan {
+            subcommand: "doctor".to_string(),
+            argv: Vec::new(),
+            ..LaunchPlan::default()
+        };
+        self.launch_background(
+            plan,
+            Owner::Report("Doctor".to_string()),
+            ("Doctor", "Running Doctor"),
+            "Checking Metal runtime, environment, and configuration...".to_string(),
         );
     }
 

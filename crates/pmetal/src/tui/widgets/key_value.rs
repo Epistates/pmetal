@@ -5,7 +5,7 @@ use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Widget;
 
-use crate::tui::theme::THEME;
+use crate::tui::theme::theme;
 
 /// A key-value pair for display.
 pub struct KvPair {
@@ -59,12 +59,12 @@ impl Widget for KeyValueList<'_> {
             let padded_key = format!("{:>width$}: ", item.key, width = self.key_width as usize);
 
             let mut spans = vec![
-                Span::styled(padded_key, THEME.kv_key),
-                Span::styled(&item.value, THEME.kv_value),
+                Span::styled(padded_key, theme().kv_key),
+                Span::styled(&item.value, theme().kv_value),
             ];
 
             if let Some(unit) = &item.unit {
-                spans.push(Span::styled(format!(" {unit}"), THEME.kv_unit));
+                spans.push(Span::styled(format!(" {unit}"), theme().kv_unit));
             }
 
             Line::from(spans).render(row_area, buf);

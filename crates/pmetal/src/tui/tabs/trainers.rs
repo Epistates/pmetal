@@ -20,7 +20,7 @@ use crate::tui::tabs::datasets::DatasetPeek;
 use crate::tui::tabs::model_short_name;
 use crate::tui::tabs::panel::{FormTab, JobPanel, Pick};
 use crate::tui::tabs::status_panel::{render_standard, render_training_status};
-use crate::tui::theme::THEME;
+use crate::tui::theme::theme;
 use crate::tui::widgets::{FieldKind, FormField, FormIssue};
 
 /// One of the training tabs.
@@ -129,13 +129,13 @@ impl TrainerTab {
         if let Some(info) = info {
             lines.push(Line::from(Span::styled(
                 format!("  {info}"),
-                THEME.text_dim,
+                theme().text_dim,
             )));
         }
         if let Some(warning) = warning {
             lines.push(Line::from(Span::styled(
                 format!("  {warning}"),
-                THEME.text_warning,
+                theme().text_warning,
             )));
         }
         lines

@@ -1,28 +1,33 @@
-//! Tab definitions and implementations for the PMetal TUI.
+//! Tab definitions, category grouping, and shared table/panel helpers for the PMetal TUI.
 
 mod bench;
+mod cluster;
 mod custom_dirs;
 pub mod dashboard;
 mod datasets;
+mod datasets_ops;
 mod device;
 mod inference;
 mod jobs;
 mod models;
 mod ollama;
 pub mod panel;
+mod plugins;
 mod serve;
 mod status_panel;
 mod tools;
 mod trainers;
 
 pub use bench::BenchTab;
+pub use cluster::ClusterTab;
 pub use dashboard::DashboardTab;
 pub use datasets::scan as scan_datasets;
 pub use datasets::{DatasetEntry, DatasetPeek, DatasetsTab};
 #[cfg(test)]
 pub use datasets::{DatasetSource, Readiness as DatasetReadiness};
+pub use datasets_ops::DatasetOp;
 pub use device::{DeviceInfo, DeviceTab, read_memory_in_use};
-pub use inference::{ChatMessage, ChatRole, InferenceFocus, InferenceTab};
+pub use inference::{ChatMessage, ChatRole, InferenceFocus, InferenceTab, Setting as InferenceSetting};
 pub use jobs::{JobEntry, JobsTab, Selection as JobSelection, history_roots, scan_history};
 pub use models::{
     ModelEntry, ModelSource, ModelsTab, fit_style, is_lora_adapter, query_device_spec,
@@ -30,10 +35,12 @@ pub use models::{
 };
 pub use ollama::OllamaTab;
 pub use panel::{Applied, FormTab, Pick, RunState};
+pub use plugins::{MCP_SNIPPET, PluginsTab};
 pub use serve::ServeTab;
 pub use tools::ToolTab;
 pub use trainers::TrainerTab;
 
+use pmetal_core::events::JobKind;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Rect};
 use ratatui::style::Style;
@@ -43,7 +50,8 @@ use ratatui::widgets::{
     StatefulWidget, Table, TableState, Widget,
 };
 
-use crate::tui::theme::THEME;
+use crate::tui::mouse::{HitTarget, ScrollTarget, TableTarget, is_hovered, publish};
+use crate::tui::theme::theme;
 
 /// Extract a short model name from a model ID.
 /// e.g. "Qwen/Qwen3-0.6B" → "Qwen3-0.6B", "trained/foo" → "foo"
@@ -52,27 +60,25 @@ pub fn model_short_name(model_id: &str) -> String {
 }
 
 pub(super) fn panel_block<'a>(title: impl Into<Line<'a>>) -> Block<'a> {
+    let t = theme();
     Block::default()
         .title(title)
-        .title_style(THEME.block_title)
+        .title_style(t.block_title)
         .borders(Borders::ALL)
-        .border_style(THEME.block)
+        .border_style(t.block)
 }
 
 pub(super) fn focusable_block<'a>(title: impl Into<Line<'a>>, focused: bool) -> Block<'a> {
+    let t = theme();
     Block::default()
         .title(title)
         .title_style(if focused {
-            THEME.block_title_focused
+            t.block_title_focused
         } else {
-            THEME.block_title
+            t.block_title
         })
         .borders(Borders::ALL)
-        .border_style(if focused {
-            THEME.block_focused
-        } else {
-            THEME.block
-        })
+        .border_style(if focused { t.block_focused } else { t.block })
 }
 
 pub(super) fn render_panel<'a>(title: impl Into<Line<'a>>, area: Rect, buf: &mut Buffer) -> Rect {
@@ -88,8 +94,9 @@ pub(super) fn kv_line(
     value: impl Into<String>,
     value_style: Style,
 ) -> Line<'static> {
+    let t = theme();
     Line::from(vec![
-        Span::styled(format!("{key:<width$}"), THEME.kv_key),
+        Span::styled(format!("{key:<width$}"), t.kv_key),
         Span::styled(value.into(), value_style),
     ])
 }
@@ -131,15 +138,16 @@ pub(super) fn table_prev(
 }
 
 pub(super) fn table_row_style(index: usize) -> Style {
+    let t = theme();
     if index.is_multiple_of(2) {
-        THEME.table_row
+        t.table_row
     } else {
-        THEME.table_row_alt
+        t.table_row_alt
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn render_table_with_scrollbar<'a>(
+pub(super) fn render_table_interactive<'a>(
     rows: Vec<Row<'a>>,
     header: Row<'a>,
     widths: impl IntoIterator<Item = Constraint>,
@@ -148,11 +156,15 @@ pub(super) fn render_table_with_scrollbar<'a>(
     buf: &mut Buffer,
     table_state: &mut TableState,
     scrollbar_state: &mut ScrollbarState,
+    target: Option<(TableTarget, ScrollTarget)>,
 ) {
+    let t = theme();
+    let row_count = rows.len();
+    let inner = block.inner(area);
     let table = Table::new(rows, widths)
         .header(header)
         .block(block)
-        .row_highlight_style(THEME.table_selected)
+        .row_highlight_style(t.table_selected)
         .highlight_spacing(HighlightSpacing::Always);
 
     StatefulWidget::render(table, area, buf, table_state);
@@ -161,6 +173,35 @@ pub(super) fn render_table_with_scrollbar<'a>(
         .begin_symbol(None)
         .end_symbol(None)
         .render(area, buf, scrollbar_state);
+
+    if let Some((table_id, scroll_id)) = target {
+        let body_y = inner.y.saturating_add(1);
+        let body_h = inner.height.saturating_sub(1);
+        let offset = table_state.offset();
+        let selected = table_state.selected();
+        for vis in 0..body_h {
+            let row_idx = offset + vis as usize;
+            if row_idx >= row_count {
+                break;
+            }
+            let row_rect = Rect::new(inner.x, body_y + vis, inner.width.saturating_sub(1), 1);
+            if selected != Some(row_idx) && is_hovered(row_rect) {
+                buf.set_style(row_rect, t.hover);
+            }
+            publish(row_rect, HitTarget::TableRow { table: table_id, row: row_idx });
+        }
+        if area.width > 1 && row_count > body_h as usize {
+            let sb_rect = Rect::new(area.right().saturating_sub(1), inner.y, 1, inner.height);
+            publish(
+                sb_rect,
+                HitTarget::Scrollbar {
+                    target: scroll_id,
+                    area: sb_rect,
+                    max_scroll: row_count.saturating_sub(1),
+                },
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -186,14 +227,68 @@ pub(super) mod test_util {
     }
 }
 
+/// Top-level header categories organizing all TUI tabs into six groups.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TabCategory {
+    Workspace,
+    Train,
+    Run,
+    Tools,
+    Measure,
+    Infra,
+}
+
+impl TabCategory {
+    pub const ALL: &'static [TabCategory] = &[
+        TabCategory::Workspace,
+        TabCategory::Train,
+        TabCategory::Run,
+        TabCategory::Tools,
+        TabCategory::Measure,
+        TabCategory::Infra,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            TabCategory::Workspace => "Workspace",
+            TabCategory::Train => "Train",
+            TabCategory::Run => "Run",
+            TabCategory::Tools => "Tools",
+            TabCategory::Measure => "Measure",
+            TabCategory::Infra => "Infra",
+        }
+    }
+
+    /// Tabs belonging to this category, in display order.
+    pub fn tabs(self) -> Vec<Tab> {
+        Tab::ALL
+            .iter()
+            .copied()
+            .filter(|t| t.category() == self)
+            .collect()
+    }
+
+    pub fn next(self) -> Self {
+        let idx = Self::ALL.iter().position(|&c| c == self).unwrap_or(0);
+        Self::ALL[(idx + 1) % Self::ALL.len()]
+    }
+
+    pub fn prev(self) -> Self {
+        let idx = Self::ALL.iter().position(|&c| c == self).unwrap_or(0);
+        Self::ALL[(idx + Self::ALL.len() - 1) % Self::ALL.len()]
+    }
+}
+
 /// All available tabs in the TUI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Tab {
-    Dashboard,
+    // Workspace
     Device,
     Models,
     Datasets,
-    Tokenize,
+    Jobs,
+    Dashboard,
+    // Train
     Training,
     EmbedTrain,
     Pretrain,
@@ -206,6 +301,7 @@ pub enum Tab {
     TrainDiffusion,
     TrainTts,
     TrainAsr,
+    // Run
     Inference,
     Dflash,
     Decide,
@@ -217,34 +313,39 @@ pub enum Tab {
     Compose,
     Video,
     Vocode,
+    // Tools
+    Tokenize,
     Fuse,
     Quantize,
     Imatrix,
     PackExperts,
     Merge,
-    Bench,
-    Eval,
+    Verify,
+    Upload,
     Ollama,
-    Jobs,
+    // Measure
+    Bench,
+    BenchWorkload,
+    BenchCorpus,
+    BenchGen,
+    BenchGdn,
+    Eval,
+    // Infra
+    Cluster,
+    ClusterUp,
+    Plugins,
 }
 
 impl Tab {
-    /// All tabs in display order.
-    ///
-    /// Ordering rationale:
-    /// - System/data tabs first: Device, Models, Datasets, Tokenize
-    /// - Training family: Training, EmbedTrain, Pretrain, Distillation, Rlkd, Grpo, Preference,
-    ///   TrainMtp, TrainDraft, TrainDiffusion, TrainTts, TrainAsr
-    /// - Dashboard (metrics monitor) after training group
-    /// - Inference/serving/audio/image: Inference, DFlash, Decide, Serve, Speak, Transcribe, Upscale, Compose, Vocode
-    /// - Post-processing: Fuse, Quantize, IMatrix, PackExperts, Merge, Bench, Eval
-    /// - External exports: Modelfile
-    /// - Jobs log last
+    /// All tabs in category-grouped display order.
     pub const ALL: &[Tab] = &[
+        // Workspace
         Tab::Device,
         Tab::Models,
         Tab::Datasets,
-        Tab::Tokenize,
+        Tab::Jobs,
+        Tab::Dashboard,
+        // Train
         Tab::Training,
         Tab::EmbedTrain,
         Tab::Pretrain,
@@ -257,7 +358,7 @@ impl Tab {
         Tab::TrainDiffusion,
         Tab::TrainTts,
         Tab::TrainAsr,
-        Tab::Dashboard,
+        // Run
         Tab::Inference,
         Tab::Dflash,
         Tab::Decide,
@@ -269,18 +370,89 @@ impl Tab {
         Tab::Compose,
         Tab::Video,
         Tab::Vocode,
+        // Tools
+        Tab::Tokenize,
         Tab::Fuse,
         Tab::Quantize,
         Tab::Imatrix,
         Tab::PackExperts,
         Tab::Merge,
-        Tab::Bench,
-        Tab::Eval,
+        Tab::Verify,
+        Tab::Upload,
         Tab::Ollama,
-        Tab::Jobs,
+        // Measure
+        Tab::Bench,
+        Tab::BenchWorkload,
+        Tab::BenchCorpus,
+        Tab::BenchGen,
+        Tab::BenchGdn,
+        Tab::Eval,
+        // Infra
+        Tab::Cluster,
+        Tab::ClusterUp,
+        Tab::Plugins,
     ];
 
-    /// Icon for the tab (using ASCII-safe characters for wide terminal compat).
+    /// Top-level header group for this tab.
+    pub const fn category(self) -> TabCategory {
+        match self {
+            Tab::Device | Tab::Models | Tab::Datasets | Tab::Jobs | Tab::Dashboard => {
+                TabCategory::Workspace
+            }
+            Tab::Training
+            | Tab::EmbedTrain
+            | Tab::Pretrain
+            | Tab::Distillation
+            | Tab::Rlkd
+            | Tab::Grpo
+            | Tab::Preference
+            | Tab::TrainMtp
+            | Tab::TrainDraft
+            | Tab::TrainDiffusion
+            | Tab::TrainTts
+            | Tab::TrainAsr => TabCategory::Train,
+            Tab::Inference
+            | Tab::Dflash
+            | Tab::Decide
+            | Tab::Serve
+            | Tab::Speak
+            | Tab::Transcribe
+            | Tab::Image
+            | Tab::Upscale
+            | Tab::Compose
+            | Tab::Video
+            | Tab::Vocode => TabCategory::Run,
+            Tab::Tokenize
+            | Tab::Fuse
+            | Tab::Quantize
+            | Tab::Imatrix
+            | Tab::PackExperts
+            | Tab::Merge
+            | Tab::Verify
+            | Tab::Upload
+            | Tab::Ollama => TabCategory::Tools,
+            Tab::Bench
+            | Tab::BenchWorkload
+            | Tab::BenchCorpus
+            | Tab::BenchGen
+            | Tab::BenchGdn
+            | Tab::Eval => TabCategory::Measure,
+            Tab::Cluster | Tab::ClusterUp | Tab::Plugins => TabCategory::Infra,
+        }
+    }
+
+    /// Corresponding [`JobKind`] for recipe lookup, if applicable.
+    pub const fn job_kind(self) -> Option<JobKind> {
+        match self {
+            Tab::Training => Some(JobKind::Train),
+            Tab::Grpo => Some(JobKind::Grpo),
+            Tab::Preference => Some(JobKind::Preference),
+            Tab::Serve => Some(JobKind::Serve),
+            _ => None,
+        }
+    }
+
+    /// Icon for the tab (unique single ASCII character).
     pub fn icon(self) -> &'static str {
         match self {
             Tab::Dashboard => "#",
@@ -316,10 +488,19 @@ impl Tab {
             Tab::Imatrix => "i",
             Tab::PackExperts => "p",
             Tab::Merge => "x",
+            Tab::Verify => "Y",
+            Tab::Upload => "U",
             Tab::Bench => "+",
+            Tab::BenchWorkload => "W",
+            Tab::BenchCorpus => "K",
+            Tab::BenchGen => "G",
+            Tab::BenchGdn => "N",
             Tab::Eval => "?",
             Tab::Ollama => "o",
             Tab::Jobs => "%",
+            Tab::Cluster => "C",
+            Tab::ClusterUp => "O",
+            Tab::Plugins => "P",
         }
     }
 
@@ -341,7 +522,14 @@ impl Tab {
     pub fn is_form(self) -> bool {
         !matches!(
             self,
-            Tab::Dashboard | Tab::Device | Tab::Models | Tab::Datasets | Tab::Inference | Tab::Jobs
+            Tab::Dashboard
+                | Tab::Device
+                | Tab::Models
+                | Tab::Datasets
+                | Tab::Inference
+                | Tab::Jobs
+                | Tab::Cluster
+                | Tab::Plugins
         )
     }
 
@@ -360,6 +548,7 @@ impl Tab {
             | Tab::TrainDraft
             | Tab::TrainDiffusion
             | Tab::Bench
+            | Tab::BenchWorkload
             | Tab::Eval
                 if !cfg!(feature = "trainer") =>
             {
@@ -378,6 +567,7 @@ impl Tab {
             Tab::Vocode if !cfg!(feature = "vocoder") => Some("vocoder"),
             Tab::Fuse if !cfg!(feature = "lora") => Some("lora"),
             Tab::Merge if !cfg!(feature = "merge") => Some("merge"),
+            Tab::ClusterUp if !cfg!(feature = "distributed") => Some("distributed"),
             _ => None,
         }
     }
@@ -424,10 +614,19 @@ impl std::fmt::Display for Tab {
             Tab::Imatrix => write!(f, "IMatrix"),
             Tab::PackExperts => write!(f, "PackExp"),
             Tab::Merge => write!(f, "Merge"),
+            Tab::Verify => write!(f, "Verify"),
+            Tab::Upload => write!(f, "Upload"),
             Tab::Bench => write!(f, "Bench"),
+            Tab::BenchWorkload => write!(f, "Workload"),
+            Tab::BenchCorpus => write!(f, "Corpus"),
+            Tab::BenchGen => write!(f, "BenchGen"),
+            Tab::BenchGdn => write!(f, "BenchGDN"),
             Tab::Eval => write!(f, "Eval"),
             Tab::Ollama => write!(f, "Modelfile"),
             Tab::Jobs => write!(f, "Jobs"),
+            Tab::Cluster => write!(f, "Cluster"),
+            Tab::ClusterUp => write!(f, "ClusterUp"),
+            Tab::Plugins => write!(f, "Plugins"),
         }
     }
 }
@@ -457,5 +656,16 @@ mod tests {
             assert!(icons.insert(tab.icon()), "icon of {tab}");
             assert!(names.insert(tab.to_string()), "name of {tab}");
         }
+    }
+
+    #[test]
+    fn categories_partition_every_tab_with_no_empty_groups() {
+        let mut total = 0;
+        for &cat in TabCategory::ALL {
+            let tabs = cat.tabs();
+            assert!(!tabs.is_empty(), "{cat:?} is empty");
+            total += tabs.len();
+        }
+        assert_eq!(total, Tab::ALL.len());
     }
 }

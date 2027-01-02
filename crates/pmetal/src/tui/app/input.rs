@@ -1,35 +1,44 @@
-//! Keys, the mouse and pasted text.
+//! Keyboard, mouse, and paste dispatch for the PMetal TUI.
+
+use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 
 use super::{App, Pending};
 use crate::tui::modal::{Modal, ModalAction};
-use crate::tui::tabs::{InferenceFocus, JobSelection, Tab};
-use crate::tui::widgets::{FormAction, tab_at};
+use crate::tui::mouse::{
+    DragState, FooterAction, HitTarget, ModalBtn, PaneId, ScrollTarget, TableTarget,
+    copy_clipboard, scroll_offset_from_pointer,
+};
+use crate::tui::palette::build_palette_items;
+use crate::tui::tabs::{DatasetOp, InferenceFocus, JobSelection, Tab};
+use crate::tui::widgets::FormAction;
 
 fn ctrl(key: &KeyEvent, c: char) -> bool {
     key.code == KeyCode::Char(c) && key.modifiers.contains(KeyModifiers::CONTROL)
 }
 
-/// Rows a page key moves a log.
 const PAGE: usize = 10;
 
 impl App {
-    /// Whether the keyboard is typing into something: while it is, the
-    /// single-letter shortcuts (`q`, `?`, `p`) are letters.
+    /// Whether the keyboard is typing into something (suppressing single-letter globals).
     pub(crate) fn captures_text(&self) -> bool {
         match self.active_tab {
             Tab::Models => self.models.searching,
+            Tab::Datasets => self
+                .datasets
+                .op_form
+                .as_ref()
+                .is_some_and(|(_, form)| form.is_editing() || form.filtering),
             Tab::Inference => self.inference.input_focused(),
             tab => self
                 .forms
                 .get(tab)
-                .is_some_and(|form| form.panel().form.is_editing()),
+                .is_some_and(|form| form.panel().form.is_editing() || form.panel().form.filtering),
         }
     }
 
-    /// Move to another tab. A field half-edited on the tab left is put back
-    /// as it was, so coming back finds a form and not an open edit.
+    /// Move to another tab, cancelling any half-open edit cleanly.
     pub(crate) fn switch_tab(&mut self, tab: Tab) {
         if tab == self.active_tab {
             return;
@@ -41,16 +50,44 @@ impl App {
         self.active_tab = tab;
     }
 
+    fn open_command_palette(&mut self) {
+        let active_profile = self
+            .forms
+            .get(self.active_tab)
+            .and_then(|f| f.panel().form.model_profile().cloned());
+        let has_running = self
+            .forms
+            .get(self.active_tab)
+            .is_some_and(|f| f.panel().is_running());
+        let items = build_palette_items(
+            self.active_tab,
+            active_profile.as_ref(),
+            &self.models.models,
+            has_running,
+        );
+        self.push_overlay(Modal::command_palette(items));
+    }
+
+    fn open_recipe_picker(&mut self, tab: Tab) {
+        let Some(kind) = tab.job_kind() else {
+            self.notify("No built-in recipes for this tab");
+            return;
+        };
+        let profile = self
+            .forms
+            .get(tab)
+            .and_then(|f| f.panel().form.model_profile());
+        let recipes = pmetal_core::recipes::recipes_for_profile(kind, profile);
+        self.push_overlay(Modal::recipe_picker(tab, recipes));
+    }
+
     /// Handle a key press.
     pub(crate) fn handle_key(&mut self, key: KeyEvent) {
-        // The interface is on its way out; nothing it is asked now matters.
         if self.stopping {
             return;
         }
 
-        // A dialog gets the key first.
         if let Some(modal) = self.modal_stack.last_mut() {
-            // A progress dialog dismissed with Esc cancels what it was showing.
             let is_progress = matches!(modal, Modal::Progress { .. });
             if let Some(action) = modal.handle_key(key) {
                 self.modal_stack.pop();
@@ -62,22 +99,18 @@ impl App {
             return;
         }
 
-        // Ctrl+C: end an edit, or the tab's job, or the program.
         if ctrl(&key, 'c') {
             self.interrupt();
             return;
         }
 
-        // Keys that mean the same whether or not a field is being typed into.
         match key.code {
             KeyCode::Tab => {
-                let next = self.active_tab.next();
-                self.switch_tab(next);
+                self.switch_tab(self.active_tab.next());
                 return;
             }
             KeyCode::BackTab => {
-                let prev = self.active_tab.prev();
-                self.switch_tab(prev);
+                self.switch_tab(self.active_tab.prev());
                 return;
             }
             KeyCode::Right | KeyCode::Left if key.modifiers.contains(KeyModifiers::SHIFT) => {
@@ -89,7 +122,6 @@ impl App {
                 self.switch_tab(to);
                 return;
             }
-            // F2: toggle mouse capture (off lets the terminal select text)
             KeyCode::F(2) => {
                 self.mouse_wanted = !self.mouse_wanted;
                 self.notify(if self.mouse_wanted {
@@ -99,8 +131,6 @@ impl App {
                 });
                 return;
             }
-            // Number keys for direct tab access (Alt and Ctrl both work, as
-            // some terminals keep one of them).
             KeyCode::Char(c @ '1'..='9')
                 if key
                     .modifiers
@@ -111,18 +141,16 @@ impl App {
                 }
                 return;
             }
-            // Jump-to-tab palette: Alt+1-9 reaches the first nine tabs.
             KeyCode::Char('p')
                 if key.modifiers.contains(KeyModifiers::CONTROL)
                     && self.active_tab != Tab::Inference =>
             {
-                self.push_overlay(Modal::tab_picker(self.active_tab));
+                self.open_command_palette();
                 return;
             }
             _ => {}
         }
 
-        // The single-letter globals, unless the keyboard is typing.
         if !self.captures_text() {
             match key.code {
                 KeyCode::Char('q') if self.active_tab != Tab::Inference => {
@@ -131,6 +159,24 @@ impl App {
                 }
                 KeyCode::Char('?') => {
                     self.modal_stack.push(Modal::help(self.active_tab));
+                    return;
+                }
+                KeyCode::Char('T') if self.active_tab != Tab::Inference => {
+                    self.push_overlay(Modal::theme_picker(self.theme_id));
+                    return;
+                }
+                KeyCode::Char('[') if self.active_tab != Tab::Inference => {
+                    let prev_cat = self.active_tab.category().prev();
+                    if let Some(&tab) = prev_cat.tabs().first() {
+                        self.switch_tab(tab);
+                    }
+                    return;
+                }
+                KeyCode::Char(']') if self.active_tab != Tab::Inference => {
+                    let next_cat = self.active_tab.category().next();
+                    if let Some(&tab) = next_cat.tabs().first() {
+                        self.switch_tab(tab);
+                    }
                     return;
                 }
                 _ => {}
@@ -144,11 +190,12 @@ impl App {
             Tab::Datasets => self.datasets_key(key),
             Tab::Inference => self.inference_key(key),
             Tab::Jobs => self.jobs_key(key),
+            Tab::Cluster => self.cluster_key(key),
+            Tab::Plugins => self.plugins_key(key),
             tab => self.form_key(tab, key),
         }
     }
 
-    /// Ctrl+C: leave an edit, else stop what this tab is running, else quit.
     pub(crate) fn interrupt(&mut self) {
         let tab = self.active_tab;
         if let Some(form) = self.forms.get_mut(tab) {
@@ -167,28 +214,24 @@ impl App {
             self.stop_generation();
             return;
         }
-        // The monitor shows one run; Ctrl+C there stops that run.
-        if tab == Tab::Dashboard {
-            if let Some(job) = self.dashboard.following().map(str::to_string) {
-                self.stop_job(&job);
-                self.notify("Stopping the run on the monitor...");
-                return;
-            }
+        if tab == Tab::Dashboard
+            && let Some(job) = self.dashboard.following().map(str::to_string)
+        {
+            self.stop_job(&job);
+            self.notify("Stopping the run on the monitor...");
+            return;
         }
-        if tab == Tab::Jobs {
-            if let Some(job) = self.jobs.selected_live() {
-                if job.status.is_active() {
-                    let id = job.id.clone();
-                    self.stop_job(&id);
-                    self.notify("Stopping the selected job...");
-                    return;
-                }
-            }
+        if tab == Tab::Jobs
+            && let Some(job) = self.jobs.selected_live()
+            && job.status.is_active()
+        {
+            let id = job.id.clone();
+            self.stop_job(&id);
+            self.notify("Stopping the selected job...");
+            return;
         }
         self.request_quit();
     }
-
-    // ── Per-tab keys ────────────────────────────────────────────────────
 
     fn dashboard_key(&mut self, key: KeyEvent) {
         match key.code {
@@ -206,7 +249,6 @@ impl App {
                     self.models.search_query.clear();
                     self.models.search_changed();
                 }
-                // Enter keeps the filter and gives the keys back.
                 KeyCode::Enter => self.models.searching = false,
                 KeyCode::Backspace => {
                     self.models.search_query.pop();
@@ -262,6 +304,46 @@ impl App {
     }
 
     fn datasets_key(&mut self, key: KeyEvent) {
+        if let Some((_, form)) = self.datasets.op_form.as_mut() {
+            if form.is_editing() {
+                match key.code {
+                    KeyCode::Enter => {
+                        form.confirm_edit();
+                    }
+                    KeyCode::Esc => form.cancel_edit(),
+                    _ => form.handle_edit_key(key),
+                }
+                return;
+            }
+            if form.filtering {
+                form.handle_filter_key(key);
+                return;
+            }
+            match key.code {
+                KeyCode::Esc => {
+                    if !form.filter_query.is_empty() {
+                        form.clear_filter();
+                    } else {
+                        self.datasets.close_op();
+                    }
+                }
+                KeyCode::Down | KeyCode::Char('j') => form.next_param(),
+                KeyCode::Up | KeyCode::Char('k') => form.prev_param(),
+                KeyCode::Left => form.cycle_back(),
+                KeyCode::Right => {
+                    if form.current().is_some_and(|f| f.is_cycleable()) {
+                        form.handle_enter();
+                    }
+                }
+                KeyCode::Char('/') => form.start_filter(),
+                KeyCode::Enter => {
+                    form.handle_enter();
+                }
+                KeyCode::Char('S') => self.run_active_dataset_op(),
+                _ => {}
+            }
+            return;
+        }
         match key.code {
             KeyCode::Down | KeyCode::Char('j') => self.datasets.next_row(),
             KeyCode::Up | KeyCode::Char('k') => self.datasets.prev_row(),
@@ -273,6 +355,27 @@ impl App {
                     "Path to directory containing datasets:",
                 ));
             }
+            KeyCode::Char('p') => {
+                if !self.datasets.open_op(DatasetOp::Preview) {
+                    self.notify("Select a dataset first");
+                }
+            }
+            KeyCode::Char('f') => {
+                if !self.datasets.open_op(DatasetOp::Filter) {
+                    self.notify("Select a dataset first");
+                }
+            }
+            KeyCode::Char('s') => {
+                if !self.datasets.open_op(DatasetOp::Split) {
+                    self.notify("Select a dataset first");
+                }
+            }
+            KeyCode::Char('t') => {
+                if !self.datasets.open_op(DatasetOp::Template) {
+                    self.notify("Select a dataset first");
+                }
+            }
+            KeyCode::Char('F') => self.run_dataset_formats(),
             KeyCode::Char('c') => self.convert_selected_dataset(),
             KeyCode::Char('I') => self.analyze_selected_dataset(),
             KeyCode::Char('V') => self.validate_selected_dataset(),
@@ -299,9 +402,75 @@ impl App {
         }
     }
 
+    fn cluster_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Char('r') => {
+                self.cluster.probe_rdma();
+                self.notify("RDMA capabilities probed");
+            }
+            KeyCode::Char('s') => {
+                self.run_cluster_report(
+                    vec!["status".into(), "--no-discovery".into()],
+                    "Cluster Status",
+                );
+            }
+            KeyCode::Char('p') => {
+                self.run_cluster_report(vec!["preview".into()], "Cluster Preview");
+            }
+            KeyCode::Char('u') => self.switch_tab(Tab::ClusterUp),
+            KeyCode::PageDown | KeyCode::Char('j') => self.cluster.scroll_down(3),
+            KeyCode::PageUp | KeyCode::Char('k') => self.cluster.scroll_up(3),
+            _ => {}
+        }
+    }
+
+    fn plugins_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Char('d') => self.run_doctor_report(),
+            KeyCode::Char('y') => {
+                let snippet = crate::tui::tabs::MCP_SNIPPET.to_string();
+                tokio::task::spawn_blocking(move || copy_clipboard(&snippet));
+                self.notify("Copied MCP JSON snippet");
+            }
+            KeyCode::Char('R') => {
+                self.plugins.refresh();
+                self.notify("Refreshed plugins & MCP configs");
+            }
+            KeyCode::PageDown | KeyCode::Char('j') => self.plugins.scroll_down(3),
+            KeyCode::PageUp | KeyCode::Char('k') => self.plugins.scroll_up(3),
+            _ => {}
+        }
+    }
+
+    fn open_chat_setting_modal(&mut self, setting: crate::tui::tabs::InferenceSetting) {
+        use crate::tui::tabs::InferenceSetting as S;
+        let (title, prompt, prefill) = match setting {
+            S::StopTokens => (
+                "Extra Stop Tokens",
+                "Comma-separated token IDs (empty to clear):",
+                self.inference.spec.stop_token.join(","),
+            ),
+            S::IsqImatrix => (
+                "ISQ Calibration IMatrix",
+                "Path to GGUF imatrix file (empty to clear):",
+                self.inference.spec.isq_imatrix.clone().unwrap_or_default(),
+            ),
+            S::LoopLayers => (
+                "Looped Depth Layers",
+                "START-END:PASSES[@THRESHOLD] or adapter path (empty to clear):",
+                self.inference.spec.loop_layers.clone().unwrap_or_default(),
+            ),
+            _ => return,
+        };
+        let mut modal = Modal::text_input(title, prompt);
+        if !prefill.is_empty() {
+            modal.paste(&prefill);
+        }
+        self.push_prompt(modal, Pending::EditChatSetting(setting));
+    }
+
     fn inference_key(&mut self, key: KeyEvent) {
         match key.code {
-            // --- Whatever has the focus ---
             KeyCode::Char('q') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.request_quit();
             }
@@ -340,7 +509,6 @@ impl App {
             KeyCode::PageUp => self.inference.scroll_up(),
             KeyCode::PageDown => self.inference.scroll_down(),
 
-            // --- Browse mode ---
             KeyCode::Up | KeyCode::Char('k') if self.inference.focus == InferenceFocus::Browse => {
                 self.inference.prev_message();
             }
@@ -351,8 +519,7 @@ impl App {
             }
             KeyCode::Char('y') if self.inference.focus == InferenceFocus::Browse => {
                 if let Some(text) = self.inference.yank_selected() {
-                    // `pbcopy` is a process; it is not waited for here.
-                    tokio::task::spawn_blocking(move || copy_to_clipboard(&text));
+                    tokio::task::spawn_blocking(move || copy_clipboard(&text));
                     self.notify("Copied");
                 }
             }
@@ -360,9 +527,15 @@ impl App {
                 self.inference.exit_browse_mode();
             }
 
-            // --- Settings sidebar ---
             KeyCode::Up if self.inference.settings_focused() => self.inference.prev_setting(),
             KeyCode::Down if self.inference.settings_focused() => self.inference.next_setting(),
+            KeyCode::Enter
+                if self.inference.settings_focused()
+                    && self.inference.selected_setting().is_text_modal() =>
+            {
+                let setting = self.inference.selected_setting();
+                self.open_chat_setting_modal(setting);
+            }
             KeyCode::Char('+') | KeyCode::Char('=') | KeyCode::Right
                 if self.inference.settings_focused() =>
             {
@@ -378,7 +551,6 @@ impl App {
                 self.inference.toggle_settings_focus();
             }
 
-            // --- Typing a message ---
             KeyCode::Esc if self.inference.generating => self.stop_generation(),
             KeyCode::Enter if self.inference.input_focused() => self.submit_inference(),
             KeyCode::Backspace if self.inference.input_focused() => self.inference.delete_char(),
@@ -398,126 +570,157 @@ impl App {
         }
     }
 
-    // ── Form tabs ───────────────────────────────────────────────────────
+    fn sync_manual_model_profile(&mut self, tab: Tab, label: &str) {
+        if !Self::is_primary_field(tab, label) {
+            return;
+        }
+        let value = self
+            .forms
+            .get(tab)
+            .map(|f| f.panel().form.value(label))
+            .unwrap_or_default();
+        let profile = self.resolve_profile_for_value(&value);
+        if let Some(form) = self.forms.get_mut(tab) {
+            form.panel_mut().form.set_model_profile(profile);
+        }
+    }
 
-    fn form_key(&mut self, tab: Tab, key: KeyEvent) {
+    fn activate_form_enter(&mut self, tab: Tab) {
         let Some(form) = self.forms.get_mut(tab) else {
             return;
         };
+        let label = form
+            .panel()
+            .form
+            .current()
+            .map(|f| f.label.clone())
+            .unwrap_or_default();
+        match form.panel_mut().form.handle_enter() {
+            Some(FormAction::OpenModelPicker { field_label }) => {
+                self.open_model_picker(tab, field_label);
+            }
+            Some(FormAction::OpenDatasetPicker { field_label }) => {
+                self.open_dataset_picker(tab, field_label);
+            }
+            Some(FormAction::StartEdit) => {}
+            None => form.field_changed(&label),
+        }
+    }
 
-        // A field being edited takes every key.
-        if form.panel().form.is_editing() {
-            match key.code {
-                KeyCode::Enter => {
-                    let label = form
-                        .panel()
-                        .form
-                        .current()
-                        .map(|f| f.label.clone())
-                        .unwrap_or_default();
-                    if form.panel_mut().form.confirm_edit() {
-                        form.field_changed(&label);
+    fn form_key(&mut self, tab: Tab, key: KeyEvent) {
+        let (is_editing, is_filtering) = match self.forms.get(tab) {
+            Some(f) => (f.panel().form.is_editing(), f.panel().form.filtering),
+            None => return,
+        };
+
+        if is_editing {
+            let mut confirmed_label = None;
+            if let Some(form) = self.forms.get_mut(tab) {
+                match key.code {
+                    KeyCode::Enter => {
+                        let label = form
+                            .panel()
+                            .form
+                            .current()
+                            .map(|f| f.label.clone())
+                            .unwrap_or_default();
+                        if form.panel_mut().form.confirm_edit() {
+                            form.field_changed(&label);
+                            confirmed_label = Some(label);
+                        }
                     }
-                    // A refused edit stays open and says why on its row.
+                    KeyCode::Esc => form.panel_mut().form.cancel_edit(),
+                    _ => form.panel_mut().form.handle_edit_key(key),
                 }
-                KeyCode::Esc => form.panel_mut().form.cancel_edit(),
-                _ => form.panel_mut().form.handle_edit_key(key),
+            }
+            if let Some(label) = confirmed_label {
+                self.sync_manual_model_profile(tab, &label);
+            }
+            return;
+        }
+
+        if is_filtering {
+            if let Some(form) = self.forms.get_mut(tab) {
+                form.panel_mut().form.handle_filter_key(key);
             }
             return;
         }
 
         match key.code {
-            KeyCode::Down | KeyCode::Char('j') => form.panel_mut().form.next_param(),
-            KeyCode::Up | KeyCode::Char('k') => form.panel_mut().form.prev_param(),
+            KeyCode::Down | KeyCode::Char('j') => {
+                if let Some(f) = self.forms.get_mut(tab) {
+                    f.panel_mut().form.next_param();
+                }
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                if let Some(f) = self.forms.get_mut(tab) {
+                    f.panel_mut().form.prev_param();
+                }
+            }
+            KeyCode::Char('/') => {
+                if let Some(f) = self.forms.get_mut(tab) {
+                    f.panel_mut().form.start_filter();
+                }
+            }
+            KeyCode::Esc => {
+                if let Some(f) = self.forms.get_mut(tab)
+                    && !f.panel().form.filter_query.is_empty()
+                {
+                    f.panel_mut().form.clear_filter();
+                }
+            }
+            KeyCode::Char('P') => self.open_recipe_picker(tab),
             KeyCode::Left => {
-                let label = form.panel().form.current().map(|f| f.label.clone());
-                form.panel_mut().form.cycle_back();
-                if let Some(label) = label {
-                    form.field_changed(&label);
+                if let Some(form) = self.forms.get_mut(tab) {
+                    let label = form.panel().form.current().map(|f| f.label.clone());
+                    form.panel_mut().form.cycle_back();
+                    if let Some(label) = label {
+                        form.field_changed(&label);
+                    }
                 }
             }
             KeyCode::Right => {
-                // Enter on a toggle or an option list is "next".
-                if let Some(field) = form.panel().form.current().filter(|f| f.is_cycleable()) {
+                if let Some(form) = self.forms.get_mut(tab)
+                    && let Some(field) = form.panel().form.current().filter(|f| f.is_cycleable())
+                {
                     let label = field.label.clone();
                     form.panel_mut().form.handle_enter();
                     form.field_changed(&label);
                 }
             }
-            KeyCode::Enter => {
-                let label = form
-                    .panel()
-                    .form
-                    .current()
-                    .map(|f| f.label.clone())
-                    .unwrap_or_default();
-                match form.panel_mut().form.handle_enter() {
-                    Some(FormAction::OpenModelPicker { field_label }) => {
-                        self.open_model_picker(tab, field_label);
-                    }
-                    Some(FormAction::OpenDatasetPicker { field_label }) => {
-                        self.open_dataset_picker(tab, field_label);
-                    }
-                    Some(FormAction::StartEdit) => {}
-                    None => form.field_changed(&label),
-                }
-            }
+            KeyCode::Enter => self.activate_form_enter(tab),
             KeyCode::Char('S') => self.start_prompt(tab),
             KeyCode::Char('x') => {
-                if form.panel().is_running() {
-                    let title = form.panel().title;
-                    self.stop_tab_job(tab);
-                    self.notify(format!("Stopping {title}..."));
-                } else {
-                    self.notify("Nothing is running here");
+                if let Some(form) = self.forms.get(tab) {
+                    if form.panel().is_running() {
+                        let title = form.panel().title;
+                        self.stop_tab_job(tab);
+                        self.notify(format!("Stopping {title}..."));
+                    } else {
+                        self.notify("Nothing is running here");
+                    }
                 }
             }
-            KeyCode::Char('L')
-                if matches!(
-                    tab,
-                    Tab::Training
-                        | Tab::Distillation
-                        | Tab::Grpo
-                        | Tab::Rlkd
-                        | Tab::Pretrain
-                        | Tab::Preference
-                        | Tab::EmbedTrain
-                        | Tab::TrainMtp
-                        | Tab::TrainDraft
-                        | Tab::TrainDiffusion
-                        | Tab::TrainTts
-                        | Tab::TrainAsr
-                ) =>
-            {
-                self.open_learning_rate_modal(tab);
+            KeyCode::Char('L') if is_training_tab(tab) => self.open_learning_rate_modal(tab),
+            KeyCode::Char('C') if is_training_tab(tab) => self.save_checkpoint(tab),
+            KeyCode::PageUp => {
+                if let Some(f) = self.forms.get_mut(tab) {
+                    f.panel_mut().log.scroll_up(PAGE);
+                }
             }
-            KeyCode::Char('C')
-                if matches!(
-                    tab,
-                    Tab::Training
-                        | Tab::Distillation
-                        | Tab::Grpo
-                        | Tab::Rlkd
-                        | Tab::Pretrain
-                        | Tab::Preference
-                        | Tab::EmbedTrain
-                        | Tab::TrainMtp
-                        | Tab::TrainDraft
-                        | Tab::TrainDiffusion
-                        | Tab::TrainTts
-                        | Tab::TrainAsr
-                ) =>
-            {
-                self.save_checkpoint(tab);
+            KeyCode::PageDown => {
+                if let Some(f) = self.forms.get_mut(tab) {
+                    f.panel_mut().log.scroll_down(PAGE);
+                }
             }
-            KeyCode::PageUp => form.panel_mut().log.scroll_up(PAGE),
-            KeyCode::PageDown => form.panel_mut().log.scroll_down(PAGE),
-            KeyCode::End => form.panel_mut().log.follow(),
+            KeyCode::End => {
+                if let Some(f) = self.forms.get_mut(tab) {
+                    f.panel_mut().log.follow();
+                }
+            }
             _ => {}
         }
     }
-
-    // ── Dialogs that pick ───────────────────────────────────────────────
 
     pub(crate) fn open_model_picker(&mut self, tab: Tab, field: String) {
         let accepts = self.forms.get(tab).and_then(|f| {
@@ -539,8 +742,6 @@ impl App {
         let entries = self.dataset_picker_entries();
         self.modal_stack.push(Modal::dataset_picker(entries));
     }
-
-    // ── Shortcuts from the Models tab ───────────────────────────────────
 
     fn train_selected_model(&mut self) {
         let Some(model) = self.models.selected_model().cloned() else {
@@ -619,25 +820,283 @@ impl App {
         self.open_dataset_picker(Tab::Distillation, "Dataset".to_string());
     }
 
-    // ── The mouse ───────────────────────────────────────────────────────
-
-    /// Handle mouse events.
     pub(crate) fn handle_mouse(&mut self, mouse: MouseEvent) {
-        // A dialog owns the screen.
-        if !self.modal_stack.is_empty() || self.stopping {
+        if self.stopping {
             return;
         }
         match mouse.kind {
-            MouseEventKind::Down(MouseButton::Left) if mouse.row < 2 => {
-                if let Some(tab) =
-                    tab_at(mouse.column, self.header_width, Tab::ALL, self.active_tab)
+            MouseEventKind::Moved => self.hits.set_hover(mouse.column, mouse.row),
+            MouseEventKind::Up(MouseButton::Left) => self.hits.end_drag(),
+            MouseEventKind::Drag(MouseButton::Left) => {
+                self.handle_mouse_drag(mouse.column, mouse.row);
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.handle_mouse_click(mouse.column, mouse.row);
+            }
+            MouseEventKind::ScrollUp => self.handle_mouse_wheel(mouse.column, mouse.row, false),
+            MouseEventKind::ScrollDown => self.handle_mouse_wheel(mouse.column, mouse.row, true),
+            _ => {}
+        }
+    }
+
+    fn handle_mouse_drag(&mut self, col: u16, row: u16) {
+        let Some(drag) = self.hits.active_drag.clone() else {
+            return;
+        };
+        match drag {
+            DragState::Divider {
+                id,
+                vertical,
+                bounds,
+            } => {
+                self.splits.apply_drag(id, bounds, col, row, vertical);
+            }
+            DragState::Scrollbar {
+                target,
+                area,
+                max_scroll,
+                ..
+            } => {
+                let offset = scroll_offset_from_pointer(area, row, max_scroll);
+                self.apply_scrollbar_offset(target, offset);
+            }
+        }
+    }
+
+    fn apply_scrollbar_offset(&mut self, target: ScrollTarget, offset: usize) {
+        match target {
+            ScrollTarget::ModelsTable => self.models.scroll_to_offset(offset),
+            ScrollTarget::DatasetsTable => self.datasets.scroll_to_offset(offset),
+            ScrollTarget::JobsTable => self.jobs.scroll_to_offset(offset),
+            ScrollTarget::FormList => {
+                if self.active_tab == Tab::Datasets
+                    && let Some((_, form)) = self.datasets.op_form.as_mut()
                 {
-                    self.switch_tab(tab);
+                    form.set_scroll_offset(offset);
+                } else if let Some(form) = self.forms.get_mut(self.active_tab) {
+                    form.panel_mut().form.set_scroll_offset(offset);
                 }
             }
-            MouseEventKind::ScrollUp => self.scroll_active(false),
-            MouseEventKind::ScrollDown => self.scroll_active(true),
-            _ => {}
+            ScrollTarget::ChatMessages => self.inference.set_scroll_offset(offset),
+            ScrollTarget::ChatSettings => self.inference.set_settings_scroll(offset),
+        }
+    }
+
+    fn handle_mouse_click(&mut self, col: u16, row: u16) {
+        self.hits.set_hover(col, row);
+        if self.hits.start_drag(col, row, self.content_area) {
+            if let Some(DragState::Scrollbar {
+                target,
+                area,
+                max_scroll,
+                ..
+            }) = self.hits.active_drag.clone()
+            {
+                let offset = scroll_offset_from_pointer(area, row, max_scroll);
+                self.apply_scrollbar_offset(target, offset);
+            }
+            return;
+        }
+        let Some((target, is_double)) = self.hits.register_click(col, row, Instant::now()) else {
+            return;
+        };
+
+        if !self.modal_stack.is_empty() {
+            match target {
+                HitTarget::ModalBackdrop | HitTarget::ModalButton(ModalBtn::Close) => {
+                    let is_progress = matches!(self.modal_stack.last(), Some(Modal::Progress { .. }));
+                    self.modal_stack.pop();
+                    if is_progress {
+                        self.cancel_hf_search();
+                    }
+                    self.handle_modal_action(ModalAction::None);
+                }
+                HitTarget::ModalButton(ModalBtn::Yes) => {
+                    self.modal_stack.pop();
+                    self.handle_modal_action(ModalAction::Confirmed);
+                }
+                HitTarget::ModalButton(ModalBtn::No) => {
+                    self.modal_stack.pop();
+                    self.handle_modal_action(ModalAction::None);
+                }
+                HitTarget::ModalRow(idx) => {
+                    let action = self
+                        .modal_stack
+                        .last_mut()
+                        .and_then(|m| m.handle_mouse_row(idx, is_double));
+                    if let Some(act) = action {
+                        self.modal_stack.pop();
+                        self.handle_modal_action(act);
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        match target {
+            HitTarget::Category(cat) => {
+                if self.active_tab.category() != cat
+                    && let Some(&first) = cat.tabs().first()
+                {
+                    self.switch_tab(first);
+                }
+            }
+            HitTarget::Tab(tab) => self.switch_tab(tab),
+            HitTarget::PaletteButton => self.open_command_palette(),
+            HitTarget::ThemeButton => self.push_overlay(Modal::theme_picker(self.theme_id)),
+            HitTarget::RunningBadge => self.switch_tab(Tab::Jobs),
+            HitTarget::FooterHint(act) => self.dispatch_footer_action(act),
+            HitTarget::FormRow(idx) => {
+                if self.active_tab == Tab::Datasets
+                    && let Some((_, form)) = self.datasets.op_form.as_mut()
+                {
+                    if form.select_field_index(idx) && is_double {
+                        form.handle_enter();
+                    }
+                } else if let Some(form) = self.forms.get_mut(self.active_tab)
+                    && form.panel_mut().form.select_field_index(idx)
+                    && is_double
+                {
+                    self.activate_form_enter(self.active_tab);
+                }
+            }
+            HitTarget::TableRow { table, row } => match table {
+                TableTarget::Models => {
+                    self.models.select_row(row);
+                    if is_double {
+                        self.chat_with_selected_model();
+                    }
+                }
+                TableTarget::Datasets => self.datasets.select_row(row),
+                TableTarget::Jobs => self.jobs.select_row(row),
+            },
+            HitTarget::ChatSetting(idx) => {
+                self.inference.select_setting(idx);
+                if is_double {
+                    let s = self.inference.selected_setting();
+                    if s.is_text_modal() {
+                        self.open_chat_setting_modal(s);
+                    } else {
+                        self.inference.increment_setting();
+                    }
+                }
+            }
+            HitTarget::ChatInput => {
+                self.inference.focus = InferenceFocus::Input;
+                self.inference.selected_message = None;
+            }
+            HitTarget::ChatMessage(idx) => {
+                self.inference.selected_message = Some(idx);
+                if is_double && let Some(text) = self.inference.yank_selected() {
+                    tokio::task::spawn_blocking(move || copy_clipboard(&text));
+                    self.notify("Copied message");
+                }
+            }
+            HitTarget::Pane(_)
+            | HitTarget::Divider { .. }
+            | HitTarget::Scrollbar { .. }
+            | HitTarget::ModalRow(_)
+            | HitTarget::ModalButton(_)
+            | HitTarget::ModalBackdrop => {}
+        }
+    }
+
+    fn dispatch_footer_action(&mut self, action: FooterAction) {
+        match action {
+            FooterAction::Help => self.modal_stack.push(Modal::help(self.active_tab)),
+            FooterAction::Palette => self.open_command_palette(),
+            FooterAction::Theme => self.push_overlay(Modal::theme_picker(self.theme_id)),
+            FooterAction::Start => {
+                if self.active_tab == Tab::Datasets && self.datasets.op_form.is_some() {
+                    self.run_active_dataset_op();
+                } else if self.active_tab.is_form() {
+                    self.start_prompt(self.active_tab);
+                }
+            }
+            FooterAction::Stop => {
+                if self.active_tab == Tab::Jobs {
+                    if let Some(JobSelection::Live(id)) = self.jobs.selection() {
+                        let id = id.to_string();
+                        self.stop_job(&id);
+                    }
+                } else if self.active_tab.is_form() {
+                    self.stop_tab_job(self.active_tab);
+                }
+            }
+            FooterAction::Rescan => match self.active_tab {
+                Tab::Models => self.rescan_models(),
+                Tab::Datasets => self.rescan_datasets(),
+                Tab::Jobs => self.rescan_history(),
+                Tab::Plugins => self.plugins.refresh(),
+                _ => {}
+            },
+            FooterAction::Filter => {
+                if self.active_tab == Tab::Models {
+                    self.models.searching = true;
+                } else if let Some(form) = self.forms.get_mut(self.active_tab) {
+                    form.panel_mut().form.start_filter();
+                }
+            }
+            FooterAction::Clear => {
+                if self.active_tab == Tab::Inference {
+                    self.inference.clear_chat();
+                    self.notify("Chat cleared");
+                }
+            }
+            FooterAction::Quit => self.request_quit(),
+        }
+    }
+
+    fn handle_mouse_wheel(&mut self, col: u16, row: u16, down: bool) {
+        if let Some(modal) = self.modal_stack.last_mut() {
+            modal.handle_mouse_scroll(down);
+            return;
+        }
+        match self.hits.pane_at(col, row) {
+            Some(PaneId::ModelsTable) if down => self.models.next_row(),
+            Some(PaneId::ModelsTable) => self.models.prev_row(),
+            Some(PaneId::DatasetsTable) if down => self.datasets.next_row(),
+            Some(PaneId::DatasetsTable) => self.datasets.prev_row(),
+            Some(PaneId::JobsTable) if down => self.jobs.next_row(),
+            Some(PaneId::JobsTable) => self.jobs.prev_row(),
+            Some(PaneId::JobsDetail) if down => self.jobs.scroll_log_down(3),
+            Some(PaneId::JobsDetail) => self.jobs.scroll_log_up(3),
+            Some(PaneId::FormLog) => {
+                if let Some(form) = self.forms.get_mut(self.active_tab) {
+                    if down {
+                        form.panel_mut().log.scroll_down(3);
+                    } else {
+                        form.panel_mut().log.scroll_up(3);
+                    }
+                }
+            }
+            Some(PaneId::FormList) => {
+                if self.active_tab == Tab::Datasets
+                    && let Some((_, form)) = self.datasets.op_form.as_mut()
+                {
+                    if down {
+                        form.next_param();
+                    } else {
+                        form.prev_param();
+                    }
+                } else if let Some(form) = self.forms.get_mut(self.active_tab) {
+                    if down {
+                        form.panel_mut().form.next_param();
+                    } else {
+                        form.panel_mut().form.prev_param();
+                    }
+                }
+            }
+            Some(PaneId::ChatSettings) if down => self.inference.next_setting(),
+            Some(PaneId::ChatSettings) => self.inference.prev_setting(),
+            Some(PaneId::ChatMessages) if down => self.inference.scroll_down(),
+            Some(PaneId::ChatMessages) => self.inference.scroll_up(),
+            Some(PaneId::ClusterPreview) if down => self.cluster.scroll_down(3),
+            Some(PaneId::ClusterPreview) => self.cluster.scroll_up(3),
+            Some(PaneId::PluginsDetail) if down => self.plugins.scroll_down(3),
+            Some(PaneId::PluginsDetail) => self.plugins.scroll_up(3),
+            _ => self.scroll_active(down),
         }
     }
 
@@ -651,6 +1110,10 @@ impl App {
             Tab::Jobs => self.jobs.prev_row(),
             Tab::Inference if down => self.inference.scroll_down(),
             Tab::Inference => self.inference.scroll_up(),
+            Tab::Cluster if down => self.cluster.scroll_down(3),
+            Tab::Cluster => self.cluster.scroll_up(3),
+            Tab::Plugins if down => self.plugins.scroll_down(3),
+            Tab::Plugins => self.plugins.scroll_up(3),
             tab => {
                 if let Some(form) = self.forms.get_mut(tab) {
                     if down {
@@ -662,8 +1125,6 @@ impl App {
             }
         }
     }
-
-    // ── Pasted text ─────────────────────────────────────────────────────
 
     pub(crate) fn handle_paste(&mut self, text: &str) {
         if let Some(modal) = self.modal_stack.last_mut() {
@@ -677,6 +1138,11 @@ impl App {
                     .extend(text.chars().filter(|c| !c.is_control()));
                 self.models.search_changed();
             }
+            Tab::Datasets => {
+                if let Some((_, form)) = self.datasets.op_form.as_mut() {
+                    form.paste(text);
+                }
+            }
             Tab::Inference if self.inference.input_focused() => self.inference.paste(text),
             tab => {
                 if let Some(form) = self.forms.get_mut(tab) {
@@ -687,15 +1153,20 @@ impl App {
     }
 }
 
-/// Copy text to the system clipboard using macOS `pbcopy`.
-fn copy_to_clipboard(text: &str) {
-    use std::io::Write;
-    use std::process::{Command, Stdio};
-
-    if let Ok(mut child) = Command::new("pbcopy").stdin(Stdio::piped()).spawn() {
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(text.as_bytes());
-        }
-        let _ = child.wait();
-    }
+fn is_training_tab(tab: Tab) -> bool {
+    matches!(
+        tab,
+        Tab::Training
+            | Tab::Distillation
+            | Tab::Grpo
+            | Tab::Rlkd
+            | Tab::Pretrain
+            | Tab::Preference
+            | Tab::EmbedTrain
+            | Tab::TrainMtp
+            | Tab::TrainDraft
+            | Tab::TrainDiffusion
+            | Tab::TrainTts
+            | Tab::TrainAsr
+    )
 }

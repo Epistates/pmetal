@@ -17,7 +17,7 @@ use ratatui::widgets::{
 };
 
 use crate::tui::tabs::{kv_line, panel_block, render_panel};
-use crate::tui::theme::{THEME, chart};
+use crate::tui::theme::{theme, chart};
 
 /// Steps kept for the stats and the timing panel (the newest).
 const MAX_STEPS: usize = 5_000;
@@ -218,22 +218,22 @@ impl DashboardTab {
         let block = Block::default()
             .title(title)
             .title_style(if self.paused {
-                THEME.text_warning
+                theme().text_warning
             } else {
-                THEME.block_title
+                theme().block_title
             })
             .borders(Borders::ALL)
-            .border_style(THEME.block);
+            .border_style(theme().block);
 
         if self.loss_data.is_empty() {
             let lines = if let Some(ref phase) = self.phase {
                 vec![
                     Line::from(""),
-                    Line::from(Span::styled(format!("  {phase}"), THEME.text_warning)),
+                    Line::from(Span::styled(format!("  {phase}"), theme().text_warning)),
                     Line::from(""),
                     Line::from(Span::styled(
                         "  The loss curve appears once training begins.",
-                        THEME.text_dim,
+                        theme().text_dim,
                     )),
                 ]
             } else if self.diverged > 0 {
@@ -241,29 +241,29 @@ impl DashboardTab {
                     Line::from(""),
                     Line::from(Span::styled(
                         "  The loss is NaN or infinite: the run has diverged.",
-                        THEME.text_error,
+                        theme().text_error,
                     )),
                     Line::from(Span::styled(
                         "  Lower the learning rate or check the data.",
-                        THEME.text_dim,
+                        theme().text_dim,
                     )),
                 ]
             } else {
                 vec![
                     Line::from(""),
-                    Line::from(Span::styled("  No run to show.", THEME.text_muted)),
+                    Line::from(Span::styled("  No run to show.", theme().text_muted)),
                     Line::from(""),
                     Line::from(Span::styled(
                         "  Start a run from Training, Pretrain, EmbedTrain, Distill, GRPO, RLKD,",
-                        THEME.text_dim,
+                        theme().text_dim,
                     )),
                     Line::from(Span::styled(
                         "  Preference, TrainMTP, TrainDraft, Diffusion, TrainTTS or TrainASR,",
-                        THEME.text_dim,
+                        theme().text_dim,
                     )),
                     Line::from(Span::styled(
                         "  or open this view on a file: pmetal tui --metrics-file <path>.",
-                        THEME.text_dim,
+                        theme().text_dim,
                     )),
                 ]
             };
@@ -301,13 +301,13 @@ impl DashboardTab {
             .x_axis(
                 Axis::default()
                     .title("Step")
-                    .style(THEME.chart_axis)
+                    .style(theme().chart_axis)
                     .bounds([0.0, max_step]),
             )
             .y_axis(
                 Axis::default()
                     .title("Loss")
-                    .style(THEME.chart_axis)
+                    .style(theme().chart_axis)
                     .bounds([y_min, y_max])
                     .labels::<Vec<Line<'_>>>(vec![
                         format!("{y_min:.3}").into(),
@@ -334,31 +334,31 @@ impl DashboardTab {
             } else {
                 format!("{}", last.step)
             };
-            lines.push(kv_line("Epoch:", 10, epoch, THEME.kv_value));
-            lines.push(kv_line("Step:", 10, step, THEME.kv_value));
+            lines.push(kv_line("Epoch:", 10, epoch, theme().kv_value));
+            lines.push(kv_line("Step:", 10, step, theme().kv_value));
             lines.push(Line::from(vec![
-                Span::styled(format!("{:<10}", "Loss:"), THEME.kv_key),
-                Span::styled(format!("{:.4}", last.loss), THEME.kv_value),
-                Span::styled(trend, THEME.text_dim),
+                Span::styled(format!("{:<10}", "Loss:"), theme().kv_key),
+                Span::styled(format!("{:.4}", last.loss), theme().kv_value),
+                Span::styled(trend, theme().text_dim),
             ]));
             lines.push(kv_line(
                 "LR:",
                 10,
                 format!("{:.2e}", last.lr),
-                THEME.kv_value,
+                theme().kv_value,
             ));
             lines.push(kv_line(
                 "Tok/sec:",
                 10,
                 format!("{:.0}", last.tok_sec),
-                THEME.kv_value,
+                theme().kv_value,
             ));
             if let Some(norm) = last.grad_norm {
                 lines.push(kv_line(
                     "Grad norm:",
                     10,
                     format!("{norm:.3}"),
-                    THEME.kv_value,
+                    theme().kv_value,
                 ));
             }
             lines.push(Line::from(""));
@@ -369,33 +369,33 @@ impl DashboardTab {
                 "Min loss:",
                 10,
                 format!("{min:.4}"),
-                THEME.text_success,
+                theme().text_success,
             ));
             lines.push(kv_line(
                 "Avg loss:",
                 10,
                 format!("{avg:.4}"),
-                THEME.text_dim,
+                theme().text_dim,
             ));
             if self.diverged > 0 {
                 lines.push(Line::from(Span::styled(
                     format!("{} NaN/inf loss step(s)", self.diverged),
-                    THEME.text_error,
+                    theme().text_error,
                 )));
             }
         } else if let Some(ref phase) = self.phase {
-            lines.push(Line::from(Span::styled(phase.as_str(), THEME.text_warning)));
+            lines.push(Line::from(Span::styled(phase.as_str(), theme().text_warning)));
             lines.push(Line::from(""));
             lines.push(Line::from(Span::styled(
                 "Waiting for the first step…",
-                THEME.text_muted,
+                theme().text_muted,
             )));
         } else {
-            lines.push(Line::from(Span::styled("No data yet", THEME.text_muted)));
+            lines.push(Line::from(Span::styled("No data yet", theme().text_muted)));
             if self.diverged > 0 {
                 lines.push(Line::from(Span::styled(
                     format!("{} NaN/inf loss step(s)", self.diverged),
-                    THEME.text_error,
+                    theme().text_error,
                 )));
             }
         }
@@ -407,7 +407,7 @@ impl DashboardTab {
 
         if self.throughput.is_empty() {
             Paragraph::new("\n  No data")
-                .style(THEME.text_muted)
+                .style(theme().text_muted)
                 .block(block)
                 .render(area, buf);
             return;
@@ -468,7 +468,7 @@ pub fn render_timing(
 
     let Some(last) = last else {
         Paragraph::new("No timing data")
-            .style(THEME.text_muted)
+            .style(theme().text_muted)
             .render(inner, buf);
         return;
     };
@@ -483,10 +483,10 @@ pub fn render_timing(
     };
     if components.is_empty() && total <= 0.0 {
         Paragraph::new(vec![
-            Line::from(Span::styled("No timing data", THEME.text_muted)),
+            Line::from(Span::styled("No timing data", theme().text_muted)),
             Line::from(vec![
-                Span::styled("Tok/sec: ", THEME.kv_key),
-                Span::styled(format!("{:.0}", last.tok_sec), THEME.kv_value),
+                Span::styled("Tok/sec: ", theme().kv_key),
+                Span::styled(format!("{:.0}", last.tok_sec), theme().kv_value),
             ]),
         ])
         .render(inner, buf);
@@ -514,7 +514,7 @@ pub fn render_timing(
             .ratio(ratio)
             .label(Span::styled(
                 format!("{name:>11}: {ms:7.1}ms ({:.0}%)", ratio * 100.0),
-                THEME.text,
+                theme().text,
             ))
             .render(Rect::new(inner.x, y, inner.width, row_height), buf);
         y += row_height;
@@ -533,9 +533,9 @@ pub fn render_timing(
             .map(|avg| format!("  avg {avg:.1}ms"))
             .unwrap_or_default();
         Line::from(vec![
-            Span::styled("   Step: ", THEME.kv_key),
-            Span::styled(format!("{total:.1}ms"), THEME.kv_value),
-            Span::styled(format!("{per_minute}{average}"), THEME.text_dim),
+            Span::styled("   Step: ", theme().kv_key),
+            Span::styled(format!("{total:.1}ms"), theme().kv_value),
+            Span::styled(format!("{per_minute}{average}"), theme().text_dim),
         ])
         .render(Rect::new(inner.x, y, inner.width, 1), buf);
     }

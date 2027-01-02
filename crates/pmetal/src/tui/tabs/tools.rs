@@ -7,9 +7,10 @@
 //! verbatim); a line that matches nothing is simply left in the log.
 
 use pmetal_core::jobs::{
-    ComposeSpec, DecideSpec, DflashSpec, EvalSpec, FuseSpec, ImageSpec, ImatrixSpec, MergeSpec,
-    PackExpertsSpec, QuantizeSpec, SpeakSpec, TokenizeSpec, TranscribeSpec, UpscaleSpec, VideoSpec,
-    VocodeSpec,
+    BenchCorpusSpec, BenchGdnSpec, BenchGenSpec, BenchWorkloadSpec, ClusterUpSpec, ComposeSpec,
+    DecideSpec, DflashSpec, EvalSpec, FuseSpec, ImageSpec, ImatrixSpec, MergeSpec,
+    PackExpertsSpec, QuantizeSpec, SpeakSpec, TokenizeSpec, TranscribeSpec, UploadSpec,
+    UpscaleSpec, VerifySpec, VideoSpec, VocodeSpec,
 };
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -20,8 +21,8 @@ use crate::tui::tabs::dashboard::Telemetry;
 use crate::tui::tabs::model_short_name;
 use crate::tui::tabs::panel::{FormTab, JobPanel, Pick, RunState};
 use crate::tui::tabs::status_panel::render_standard;
-use crate::tui::theme::THEME;
-use crate::tui::widgets::{FormField, FormIssue, FormTabState, FormView};
+use crate::tui::theme::theme;
+use crate::tui::widgets::FormIssue;
 
 /// Which command a [`ToolTab`] runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,6 +43,13 @@ enum Tool {
     Compose,
     Video,
     Vocode,
+    BenchWorkload,
+    BenchCorpus,
+    BenchGen,
+    BenchGdn,
+    Verify,
+    Upload,
+    ClusterUp,
 }
 
 /// What a command has said about itself so far.
@@ -65,38 +73,10 @@ pub struct ToolTab {
     readout: Readout,
 }
 
-/// MLX knobs show only for MLX output; GGUF-only dynamic/KL/LoRA knobs hide in
-/// MLX mode; IMatrix, Calibration Data, and Target BPW are shared across both
-/// MLX (mixed-bit budget allocation) and GGUF (importance-weighted / KL).
-fn quantize_visibility(view: &FormView<'_>, field: &FormField) -> bool {
-    let is_mlx = view.value("Format") == "mlx";
-    match field.label.as_str() {
-        "MLX Bits" | "MLX Group Size" => is_mlx,
-        "Method"
-        | "LoRA Adapter"
-        | "KL Calibration"
-        | "Importance Percentile"
-        | "High-Prec Attention"
-        | "High-Prec Edge Layers" => !is_mlx,
-        "KL Threshold" => !is_mlx && view.value("KL Calibration") == "Enabled",
-        "Target BPW" => is_mlx || view.value("KL Calibration") == "Enabled",
-        "Calibration Context" | "Calibration Chunks" => !view.value("Calibration Data").is_empty(),
-        _ => true,
-    }
-}
-
 impl ToolTab {
-    fn build<S: pmetal_core::jobs::Spec>(
-        title: &'static str,
-        tool: Tool,
-        form: Option<FormTabState>,
-    ) -> Self {
-        let panel = match form {
-            Some(form) => JobPanel::with_form(title, form),
-            None => JobPanel::new::<S>(title),
-        };
+    fn build<S: pmetal_core::jobs::Spec>(title: &'static str, tool: Tool) -> Self {
         Self {
-            panel,
+            panel: JobPanel::new::<S>(title),
             tool,
             plan: |panel| panel.plan_for::<S>(),
             readout: Readout::default(),
@@ -104,68 +84,95 @@ impl ToolTab {
     }
 
     pub fn quantize() -> Self {
-        let form = FormTabState::for_spec::<QuantizeSpec>().with_visibility(quantize_visibility);
-        Self::build::<QuantizeSpec>("Quantize", Tool::Quantize, Some(form))
+        Self::build::<QuantizeSpec>("Quantize", Tool::Quantize)
     }
 
     pub fn merge() -> Self {
-        Self::build::<MergeSpec>("Merge", Tool::Merge, None)
+        Self::build::<MergeSpec>("Merge", Tool::Merge)
     }
 
     pub fn eval() -> Self {
-        Self::build::<EvalSpec>("Eval", Tool::Eval, None)
+        Self::build::<EvalSpec>("Eval", Tool::Eval)
     }
 
     pub fn dflash() -> Self {
-        Self::build::<DflashSpec>("DFlash", Tool::Dflash, None)
+        Self::build::<DflashSpec>("DFlash", Tool::Dflash)
     }
 
     pub fn tokenize() -> Self {
-        Self::build::<TokenizeSpec>("Tokenize", Tool::Tokenize, None)
+        Self::build::<TokenizeSpec>("Tokenize", Tool::Tokenize)
     }
 
     pub fn imatrix() -> Self {
-        Self::build::<ImatrixSpec>("IMatrix", Tool::Imatrix, None)
+        Self::build::<ImatrixSpec>("IMatrix", Tool::Imatrix)
     }
 
     pub fn fuse() -> Self {
-        Self::build::<FuseSpec>("Fuse", Tool::Fuse, None)
+        Self::build::<FuseSpec>("Fuse", Tool::Fuse)
     }
 
     pub fn pack_experts() -> Self {
-        Self::build::<PackExpertsSpec>("Pack Experts", Tool::PackExperts, None)
+        Self::build::<PackExpertsSpec>("Pack Experts", Tool::PackExperts)
     }
 
     pub fn decide() -> Self {
-        Self::build::<DecideSpec>("Decide", Tool::Decide, None)
+        Self::build::<DecideSpec>("Decide", Tool::Decide)
     }
 
     pub fn speak() -> Self {
-        Self::build::<SpeakSpec>("Speak", Tool::Speak, None)
+        Self::build::<SpeakSpec>("Speak", Tool::Speak)
     }
 
     pub fn transcribe() -> Self {
-        Self::build::<TranscribeSpec>("Transcribe", Tool::Transcribe, None)
+        Self::build::<TranscribeSpec>("Transcribe", Tool::Transcribe)
     }
 
     pub fn image() -> Self {
-        Self::build::<ImageSpec>("Image", Tool::Image, None)
+        Self::build::<ImageSpec>("Image", Tool::Image)
     }
 
     pub fn upscale() -> Self {
-        Self::build::<UpscaleSpec>("Upscale", Tool::Upscale, None)
+        Self::build::<UpscaleSpec>("Upscale", Tool::Upscale)
     }
 
     pub fn compose() -> Self {
-        Self::build::<ComposeSpec>("Compose", Tool::Compose, None)
+        Self::build::<ComposeSpec>("Compose", Tool::Compose)
     }
 
     pub fn video() -> Self {
-        Self::build::<VideoSpec>("Video", Tool::Video, None)
+        Self::build::<VideoSpec>("Video", Tool::Video)
     }
 
     pub fn vocode() -> Self {
-        Self::build::<VocodeSpec>("Vocode", Tool::Vocode, None)
+        Self::build::<VocodeSpec>("Vocode", Tool::Vocode)
+    }
+
+    pub fn bench_workload() -> Self {
+        Self::build::<BenchWorkloadSpec>("Workload Benchmark", Tool::BenchWorkload)
+    }
+
+    pub fn bench_corpus() -> Self {
+        Self::build::<BenchCorpusSpec>("Kernel Corpus", Tool::BenchCorpus)
+    }
+
+    pub fn bench_gen() -> Self {
+        Self::build::<BenchGenSpec>("Generation Profile", Tool::BenchGen)
+    }
+
+    pub fn bench_gdn() -> Self {
+        Self::build::<BenchGdnSpec>("GDN Benchmark", Tool::BenchGdn)
+    }
+
+    pub fn verify() -> Self {
+        Self::build::<VerifySpec>("Verify", Tool::Verify)
+    }
+
+    pub fn upload() -> Self {
+        Self::build::<UploadSpec>("Upload", Tool::Upload)
+    }
+
+    pub fn cluster_up() -> Self {
+        Self::build::<ClusterUpSpec>("Cluster Up", Tool::ClusterUp)
     }
 
     /// Keep the output path's ending in step with the format: a GGUF is one
@@ -187,11 +194,12 @@ impl ToolTab {
 
     /// The tab's own lines for the status box.
     fn status_extras(&self) -> Vec<Line<'static>> {
+        let t = theme();
         let r = &self.readout;
         let kv = |key: &str, value: String| {
             Line::from(vec![
-                Span::styled(format!("  {key:<12}"), THEME.kv_key),
-                Span::styled(value, THEME.kv_value),
+                Span::styled(format!("  {key:<12}"), t.kv_key),
+                Span::styled(value, t.kv_value),
             ])
         };
         let mut lines = Vec::new();
@@ -237,13 +245,20 @@ impl ToolTab {
             | Tool::Upscale
             | Tool::Compose
             | Tool::Video
-            | Tool::Vocode => {
+            | Tool::Vocode
+            | Tool::BenchWorkload
+            | Tool::BenchCorpus
+            | Tool::BenchGen
+            | Tool::BenchGdn
+            | Tool::Verify
+            | Tool::Upload
+            | Tool::ClusterUp => {
                 if matches!(self.panel.run, RunState::Completed { .. }) {
                     // The commands print their result as the last lines.
                     for line in self.panel.log.tail_text(6) {
                         lines.push(Line::from(Span::styled(
                             format!("  {line}"),
-                            THEME.text_dim,
+                            t.text_dim,
                         )));
                     }
                 }

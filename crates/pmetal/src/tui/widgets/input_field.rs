@@ -8,7 +8,7 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::text::{Line, Span};
 
-use crate::tui::theme::THEME;
+use crate::tui::theme::theme;
 
 /// What the TUI shows for a toggle that is on / off.
 pub const ENABLED: &str = "Enabled";
@@ -406,22 +406,22 @@ impl FormField {
                 }
                 s
             };
-            (display, THEME.text_warning) // Amber for editing
+            (display, theme().text_warning) // Amber for editing
         } else if self.value.is_empty() && self.is_picker() {
-            ("(not selected)".to_string(), THEME.text_muted)
+            ("(not selected)".to_string(), theme().text_muted)
         } else if self.value.is_empty() && self.required {
-            ("(required)".to_string(), THEME.text_warning)
+            ("(required)".to_string(), theme().text_warning)
         } else if self.value.is_empty() {
-            ("(not set)".to_string(), THEME.text_muted)
+            ("(not set)".to_string(), theme().text_muted)
         } else {
-            (self.value.clone(), THEME.kv_value)
+            (self.value.clone(), theme().kv_value)
         };
 
         // A hint for what Enter does, or the reason the edit was refused.
         let (hint, hint_style) = if let Some(error) = &self.error {
-            (format!("  {error}"), THEME.text_error)
+            (format!("  {error}"), theme().text_error)
         } else if self.editing {
-            ("  Enter: apply  Esc: cancel".to_string(), THEME.text_muted)
+            ("  Enter: apply  Esc: cancel".to_string(), theme().text_muted)
         } else if selected {
             let hint = match &self.kind {
                 FieldKind::ModelPicker | FieldKind::DatasetPicker => " [Enter: pick]",
@@ -432,13 +432,13 @@ impl FormField {
                 | FieldKind::Path => " [Enter: edit]",
                 FieldKind::ReadOnly => "",
             };
-            (hint.to_string(), THEME.text_muted)
+            (hint.to_string(), theme().text_muted)
         } else {
-            (String::new(), THEME.text_muted)
+            (String::new(), theme().text_muted)
         };
 
         Line::from(vec![
-            Span::styled(padded_key, THEME.kv_key),
+            Span::styled(padded_key, theme().kv_key),
             Span::styled(value_text, value_style),
             Span::styled(hint, hint_style),
         ])

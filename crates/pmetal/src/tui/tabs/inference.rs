@@ -18,8 +18,10 @@ use ratatui::widgets::{
     Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState, StatefulWidget, Widget,
 };
 
+use crate::tui::mouse::{DividerId, HitTarget, PaneId, ScrollTarget, is_hovered, publish};
 use crate::tui::tabs::focusable_block;
-use crate::tui::theme::THEME;
+use crate::tui::theme::theme;
+use crate::tui::widgets::profile_strip_line;
 use pmetal_data::infer_stream::{GenerationStats, InferStream, split_reasoning};
 
 /// A chat message.
@@ -149,10 +151,30 @@ const SAMPLING_MODES: &[&str] = &[
 ];
 
 const ANE_WEIGHT_FORMATS: &[&str] = &["int8", "fp16", "lut6", "lut4"];
+const ISQ_MODES: &[Option<&str>] = &[
+    None,
+    Some("q4"),
+    Some("q6"),
+    Some("q8"),
+    Some("mxfp4"),
+    Some("nvfp4"),
+    Some("dynamic-q4"),
+    Some("dynamic-q8"),
+    Some("auto"),
+];
+const EXPERT_POLICIES: &[Option<&str>] = &[
+    None,
+    Some("slru"),
+    Some("lfu"),
+    Some("lru"),
+    Some("expected-reuse"),
+];
+const EXPERT_PREFETCH_MODES: &[&str] = &["auto", "on", "off"];
+const PLE_OFFLOAD_MODES: &[&str] = &["auto", "off", "on", "disable"];
 
 /// What the sidebar can edit, in the order it lists them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Setting {
+pub enum Setting {
     Temperature,
     MaxTokens,
     TopK,
@@ -166,17 +188,41 @@ enum Setting {
     KvCache,
     KvQjl,
     Fp8,
+    Isq,
+    AutoLayers,
+    ResidentLayers,
+    TargetRamGb,
+    PrefillStepSize,
     NoThinking,
     NoPreserveThinking,
     HideThinking,
+    ThinkingBudget,
     DetectRepetition,
     Mtp,
+    Pld,
+    PldDraftTokens,
+    AdaptiveVerify,
     Backend,
     AneWeights,
     Reasoning,
+    JsonOutput,
+    TopLogits,
+    StopTokens,
+    MoeTopK,
+    MoeNormRescale,
+    ExpertCacheMb,
+    PinExpertCache,
+    ExpertCachePolicy,
+    CacheRoute,
+    ExpertPrefetch,
+    ResidencyBias,
+    PleOffload,
+    PleCacheMb,
+    LoopLayers,
+    IsqImatrix,
 }
 
-const SETTINGS: [Setting; 21] = [
+const SETTINGS: [Setting; 45] = [
     Setting::Temperature,
     Setting::MaxTokens,
     Setting::TopK,
@@ -190,18 +236,42 @@ const SETTINGS: [Setting; 21] = [
     Setting::KvCache,
     Setting::KvQjl,
     Setting::Fp8,
+    Setting::Isq,
+    Setting::IsqImatrix,
+    Setting::AutoLayers,
+    Setting::ResidentLayers,
+    Setting::TargetRamGb,
+    Setting::PrefillStepSize,
     Setting::NoThinking,
     Setting::NoPreserveThinking,
     Setting::HideThinking,
+    Setting::ThinkingBudget,
     Setting::DetectRepetition,
     Setting::Mtp,
+    Setting::Pld,
+    Setting::PldDraftTokens,
+    Setting::AdaptiveVerify,
     Setting::Backend,
     Setting::AneWeights,
     Setting::Reasoning,
+    Setting::JsonOutput,
+    Setting::TopLogits,
+    Setting::StopTokens,
+    Setting::MoeTopK,
+    Setting::MoeNormRescale,
+    Setting::ExpertCacheMb,
+    Setting::PinExpertCache,
+    Setting::ExpertCachePolicy,
+    Setting::CacheRoute,
+    Setting::ExpertPrefetch,
+    Setting::ResidencyBias,
+    Setting::PleOffload,
+    Setting::PleCacheMb,
+    Setting::LoopLayers,
 ];
 
 impl Setting {
-    fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
             Setting::Temperature => "Temperature",
             Setting::MaxTokens => "Max Tokens",
@@ -216,14 +286,38 @@ impl Setting {
             Setting::KvCache => "KV Cache",
             Setting::KvQjl => "KV QJL",
             Setting::Fp8 => "FP8",
+            Setting::Isq => "ISQ",
+            Setting::IsqImatrix => "ISQ IMatrix",
+            Setting::AutoLayers => "Auto Layers",
+            Setting::ResidentLayers => "Res Layers",
+            Setting::TargetRamGb => "Target RAM",
+            Setting::PrefillStepSize => "Prefill Step",
             Setting::NoThinking => "No Thinking",
             Setting::NoPreserveThinking => "Drop Think",
             Setting::HideThinking => "Hide Think",
+            Setting::ThinkingBudget => "Think Budget",
             Setting::DetectRepetition => "Rep Guard",
             Setting::Mtp => "MTP Draft",
+            Setting::Pld => "PLD Draft",
+            Setting::PldDraftTokens => "PLD Width",
+            Setting::AdaptiveVerify => "Adapt Verify",
             Setting::Backend => "Backend",
             Setting::AneWeights => "ANE Weights",
             Setting::Reasoning => "Reasoning",
+            Setting::JsonOutput => "JSON Mode",
+            Setting::TopLogits => "Top Logits",
+            Setting::StopTokens => "Stop Tokens",
+            Setting::MoeTopK => "MoE Top-k",
+            Setting::MoeNormRescale => "MoE WYN",
+            Setting::ExpertCacheMb => "Exp Cache MB",
+            Setting::PinExpertCache => "Pin Experts",
+            Setting::ExpertCachePolicy => "Exp Policy",
+            Setting::CacheRoute => "Cache Route",
+            Setting::ExpertPrefetch => "Exp Prefetch",
+            Setting::ResidencyBias => "Res Bias",
+            Setting::PleOffload => "PLE Offload",
+            Setting::PleCacheMb => "PLE Cache MB",
+            Setting::LoopLayers => "Loop Layers",
         }
     }
 
@@ -238,8 +332,22 @@ impl Setting {
             Setting::RepetitionPenalty => "repetition_penalty",
             Setting::FrequencyPenalty => "frequency_penalty",
             Setting::PresencePenalty => "presence_penalty",
+            Setting::ThinkingBudget => "thinking_budget",
+            Setting::TargetRamGb => "target_ram_gb",
+            Setting::PrefillStepSize => "prefill_step_size",
+            Setting::PldDraftTokens => "pld_draft_tokens",
+            Setting::TopLogits => "top_logits",
+            Setting::MoeTopK => "moe_top_k",
+            Setting::ExpertCacheMb => "expert_cache_mb",
+            Setting::ResidencyBias => "residency_bias",
+            Setting::PleCacheMb => "ple_cache_mb",
             _ => return None,
         })
+    }
+
+    /// Text-entry settings edited via a modal when selected with Enter.
+    pub fn is_text_modal(self) -> bool {
+        matches!(self, Setting::StopTokens | Setting::IsqImatrix | Setting::LoopLayers)
     }
 }
 
@@ -681,6 +789,15 @@ impl InferenceTab {
 
     // ── Settings ────────────────────────────────────────────────────────
 
+    /// Currently selected setting (for modal text editing).
+    pub fn selected_setting(&self) -> Setting {
+        let visible = self.visible_settings();
+        visible
+            .get(self.settings_selected)
+            .copied()
+            .unwrap_or(Setting::Temperature)
+    }
+
     fn is_setting_visible(&self, setting: Setting) -> bool {
         let known_caps = self
             .model_profile
@@ -692,16 +809,54 @@ impl InferenceTab {
                     || self.spec.backend == "ane"
                     || known_caps.is_none_or(|p| p.capabilities.ane)
             }
+            Setting::IsqImatrix => self.spec.isq.is_some(),
+            Setting::ResidentLayers => !self.spec.auto_layers,
+            Setting::NoThinking
+            | Setting::NoPreserveThinking
+            | Setting::HideThinking
+            | Setting::ThinkingBudget => {
+                self.spec.no_thinking
+                    || self.spec.no_preserve_thinking
+                    || self.spec.hide_thinking
+                    || self.spec.thinking_budget.is_some()
+                    || known_caps.is_none_or(|p| p.capabilities.thinking)
+            }
             Setting::Mtp => self.spec.mtp || known_caps.is_none_or(|p| p.capabilities.mtp),
+            Setting::PldDraftTokens => self.spec.pld,
+            Setting::AdaptiveVerify => {
+                self.spec.draft_model.is_some() || self.spec.mtp || self.spec.pld
+            }
             Setting::Reasoning => {
                 self.spec.reasoning_effort.is_some()
                     || known_caps.is_none_or(|p| p.capabilities.reasoning_effort)
+            }
+            Setting::TopLogits => self.spec.json,
+            Setting::MoeTopK
+            | Setting::ExpertCacheMb
+            | Setting::PinExpertCache
+            | Setting::ExpertCachePolicy
+            | Setting::CacheRoute
+            | Setting::ExpertPrefetch
+            | Setting::ResidencyBias => {
+                known_caps.is_some_and(|p| p.capabilities.moe)
+            }
+            Setting::MoeNormRescale => {
+                known_caps.is_some_and(|p| p.capabilities.moe) && self.spec.moe_top_k.is_some()
+            }
+            Setting::PleOffload => known_caps.is_some_and(|p| p.capabilities.ple),
+            Setting::PleCacheMb => {
+                known_caps.is_some_and(|p| p.capabilities.ple)
+                    && !matches!(self.spec.ple_offload.as_str(), "off" | "disable")
+            }
+            Setting::LoopLayers => {
+                self.spec.loop_layers.is_some()
+                    || known_caps.is_some_and(|p| p.capabilities.looped_depth)
             }
             _ => true,
         }
     }
 
-    fn visible_settings(&self) -> Vec<Setting> {
+    pub fn visible_settings(&self) -> Vec<Setting> {
         SETTINGS
             .iter()
             .copied()
@@ -709,12 +864,20 @@ impl InferenceTab {
             .collect()
     }
 
-    fn selected_setting(&self) -> Setting {
-        let visible = self.visible_settings();
-        visible
-            .get(self.settings_selected)
-            .copied()
-            .unwrap_or(Setting::Temperature)
+    pub fn select_setting(&mut self, idx: usize) {
+        let len = self.visible_settings().len();
+        if idx < len {
+            self.settings_selected = idx;
+            self.focus = InferenceFocus::Settings;
+        }
+    }
+
+    pub fn set_scroll_offset(&mut self, offset: usize) {
+        self.message_scroll = offset;
+    }
+
+    pub fn set_settings_scroll(&mut self, offset: usize) {
+        self.settings_scroll = offset;
     }
 
     pub fn next_setting(&mut self) {
@@ -771,17 +934,83 @@ impl InferenceTab {
             }
             Setting::KvQjl => s.kv_qjl = !s.kv_qjl,
             Setting::Fp8 => s.fp8 = !s.fp8,
+            Setting::Isq => {
+                s.isq = cycle_slice(ISQ_MODES, direction, |m| *m == s.isq.as_deref())
+                    .map(str::to_string);
+                if s.isq.is_none() {
+                    s.isq_imatrix = None;
+                }
+            }
+            Setting::IsqImatrix | Setting::StopTokens | Setting::LoopLayers => {}
+            Setting::AutoLayers => {
+                s.auto_layers = !s.auto_layers;
+                if s.auto_layers {
+                    s.resident_layers = None;
+                }
+            }
+            Setting::ResidentLayers => {
+                s.resident_layers = match (s.resident_layers, direction) {
+                    (None, _) => Some(16),
+                    (Some(n), d) if d > 0 => Some(n.saturating_add(4)),
+                    (Some(n), _) if n <= 4 => None,
+                    (Some(n), _) => Some(n - 4),
+                };
+            }
+            Setting::TargetRamGb => {
+                let next = step_number(s.target_ram_gb, 16.0, 4.0, direction, field);
+                s.target_ram_gb = Some(next.max(4.0));
+            }
+            Setting::PrefillStepSize => {
+                let next = step_number(
+                    Some(s.prefill_step_size as f64),
+                    2048.0,
+                    256.0,
+                    direction,
+                    field,
+                );
+                s.prefill_step_size = (next.max(64.0)) as usize;
+            }
             Setting::NoThinking => s.no_thinking = !s.no_thinking,
             Setting::NoPreserveThinking => s.no_preserve_thinking = !s.no_preserve_thinking,
             Setting::HideThinking => s.hide_thinking = !s.hide_thinking,
+            Setting::ThinkingBudget => {
+                step_usize(&mut s.thinking_budget, 2048.0, 256.0, direction, field, 1.0);
+            }
             Setting::DetectRepetition => s.detect_repetition = !s.detect_repetition,
-            Setting::Mtp => s.mtp = !s.mtp,
+            Setting::Mtp => {
+                s.mtp = !s.mtp;
+                if s.mtp {
+                    s.pld = false;
+                    s.draft_model = None;
+                }
+            }
+            Setting::Pld => {
+                s.pld = !s.pld;
+                if s.pld {
+                    s.mtp = false;
+                    s.draft_model = None;
+                }
+            }
+            Setting::PldDraftTokens => {
+                let next = step_number(
+                    Some(s.pld_draft_tokens as f64),
+                    6.0,
+                    1.0,
+                    direction,
+                    field,
+                );
+                s.pld_draft_tokens = next.max(1.0) as usize;
+            }
+            Setting::AdaptiveVerify => s.adaptive_verify = !s.adaptive_verify,
             Setting::Backend => {
                 s.backend = cycle_slice(InferenceBackend::ALL, direction, |b| {
                     b.as_str() == s.backend
                 })
                 .as_str()
                 .to_string();
+                if matches!(s.backend.as_str(), "standard" | "direct-metal") {
+                    s.ane = false;
+                }
             }
             Setting::AneWeights => {
                 s.ane_weights =
@@ -792,6 +1021,50 @@ impl InferenceTab {
                     *e == s.reasoning_effort.as_deref()
                 })
                 .map(str::to_string);
+            }
+            Setting::JsonOutput => {
+                s.json = !s.json;
+                if !s.json {
+                    s.top_logits = None;
+                }
+            }
+            Setting::TopLogits => {
+                step_usize(&mut s.top_logits, 10.0, 5.0, direction, field, 1.0);
+            }
+            Setting::MoeTopK => {
+                step_usize(&mut s.moe_top_k, 8.0, 1.0, direction, field, 1.0);
+            }
+            Setting::MoeNormRescale => s.moe_norm_rescale = !s.moe_norm_rescale,
+            Setting::ExpertCacheMb => {
+                step_usize(&mut s.expert_cache_mb, 4096.0, 512.0, direction, field, 0.0);
+            }
+            Setting::PinExpertCache => s.pin_expert_cache = !s.pin_expert_cache,
+            Setting::ExpertCachePolicy => {
+                s.expert_cache_policy = cycle_slice(EXPERT_POLICIES, direction, |p| {
+                    *p == s.expert_cache_policy.as_deref()
+                })
+                .map(str::to_string);
+            }
+            Setting::CacheRoute => s.cache_route = !s.cache_route,
+            Setting::ExpertPrefetch => {
+                s.expert_prefetch = cycle_slice(EXPERT_PREFETCH_MODES, direction, |m| {
+                    *m == s.expert_prefetch
+                })
+                .to_string();
+            }
+            Setting::ResidencyBias => {
+                step_f32(&mut s.residency_bias, 0.5, 0.1, direction, field);
+            }
+            Setting::PleOffload => {
+                s.ple_offload = cycle_slice(PLE_OFFLOAD_MODES, direction, |m| {
+                    *m == s.ple_offload
+                })
+                .to_string();
+            }
+            Setting::PleCacheMb => {
+                let cur = s.ple_cache_mb.map(f64::from);
+                let next = step_number(cur, 256.0, 64.0, direction, field);
+                s.ple_cache_mb = Some(next.max(0.0) as u32);
             }
         }
     }
@@ -815,14 +1088,47 @@ impl InferenceTab {
             Setting::KvCache => KvMode::Auto.apply(s),
             Setting::KvQjl => s.kv_qjl = defaults.kv_qjl,
             Setting::Fp8 => s.fp8 = defaults.fp8,
+            Setting::Isq => {
+                s.isq = defaults.isq;
+                s.isq_imatrix = None;
+            }
+            Setting::IsqImatrix => s.isq_imatrix = None,
+            Setting::AutoLayers => s.auto_layers = defaults.auto_layers,
+            Setting::ResidentLayers => s.resident_layers = defaults.resident_layers,
+            Setting::TargetRamGb => s.target_ram_gb = defaults.target_ram_gb,
+            Setting::PrefillStepSize => s.prefill_step_size = defaults.prefill_step_size,
             Setting::NoThinking => s.no_thinking = defaults.no_thinking,
             Setting::NoPreserveThinking => s.no_preserve_thinking = defaults.no_preserve_thinking,
             Setting::HideThinking => s.hide_thinking = defaults.hide_thinking,
+            Setting::ThinkingBudget => s.thinking_budget = defaults.thinking_budget,
             Setting::DetectRepetition => s.detect_repetition = defaults.detect_repetition,
             Setting::Mtp => s.mtp = defaults.mtp,
+            Setting::Pld => s.pld = defaults.pld,
+            Setting::PldDraftTokens => s.pld_draft_tokens = defaults.pld_draft_tokens,
+            Setting::AdaptiveVerify => s.adaptive_verify = defaults.adaptive_verify,
             Setting::Backend => s.backend = defaults.backend,
             Setting::AneWeights => s.ane_weights = defaults.ane_weights,
             Setting::Reasoning => s.reasoning_effort = defaults.reasoning_effort,
+            Setting::JsonOutput => {
+                s.json = defaults.json;
+                s.top_logits = None;
+            }
+            Setting::TopLogits => s.top_logits = defaults.top_logits,
+            Setting::StopTokens => s.stop_token.clear(),
+            Setting::MoeTopK => {
+                s.moe_top_k = defaults.moe_top_k;
+                s.moe_norm_rescale = false;
+            }
+            Setting::MoeNormRescale => s.moe_norm_rescale = defaults.moe_norm_rescale,
+            Setting::ExpertCacheMb => s.expert_cache_mb = defaults.expert_cache_mb,
+            Setting::PinExpertCache => s.pin_expert_cache = defaults.pin_expert_cache,
+            Setting::ExpertCachePolicy => s.expert_cache_policy = defaults.expert_cache_policy,
+            Setting::CacheRoute => s.cache_route = defaults.cache_route,
+            Setting::ExpertPrefetch => s.expert_prefetch = defaults.expert_prefetch,
+            Setting::ResidencyBias => s.residency_bias = defaults.residency_bias,
+            Setting::PleOffload => s.ple_offload = defaults.ple_offload,
+            Setting::PleCacheMb => s.ple_cache_mb = defaults.ple_cache_mb,
+            Setting::LoopLayers => s.loop_layers = defaults.loop_layers,
         }
     }
 
@@ -958,11 +1264,27 @@ impl InferenceTab {
             Setting::KvCache => KvMode::of(s).label().to_string(),
             Setting::KvQjl => on_off(s.kv_qjl),
             Setting::Fp8 => on_off(s.fp8),
+            Setting::Isq => s.isq.clone().unwrap_or_else(|| "off".to_string()),
+            Setting::IsqImatrix => s.isq_imatrix.clone().unwrap_or_else(|| "(none)".to_string()),
+            Setting::AutoLayers => on_off(s.auto_layers),
+            Setting::ResidentLayers => s
+                .resident_layers
+                .map_or_else(|| "auto".to_string(), |v| v.to_string()),
+            Setting::TargetRamGb => s
+                .target_ram_gb
+                .map_or_else(|| "auto".to_string(), |v| format!("{v:.0} GiB")),
+            Setting::PrefillStepSize => s.prefill_step_size.to_string(),
             Setting::NoThinking => on_off(s.no_thinking),
             Setting::NoPreserveThinking => on_off(s.no_preserve_thinking),
             Setting::HideThinking => on_off(s.hide_thinking),
+            Setting::ThinkingBudget => s
+                .thinking_budget
+                .map_or_else(|| "unlimited".to_string(), |v| v.to_string()),
             Setting::DetectRepetition => on_off(s.detect_repetition),
             Setting::Mtp => on_off(s.mtp),
+            Setting::Pld => on_off(s.pld),
+            Setting::PldDraftTokens => s.pld_draft_tokens.to_string(),
+            Setting::AdaptiveVerify => on_off(s.adaptive_verify),
             Setting::Backend => InferenceBackend::ALL
                 .iter()
                 .find(|b| b.as_str() == s.backend)
@@ -972,6 +1294,39 @@ impl InferenceTab {
                 .reasoning_effort
                 .clone()
                 .unwrap_or_else(|| "Default".to_string()),
+            Setting::JsonOutput => on_off(s.json),
+            Setting::TopLogits => s
+                .top_logits
+                .map_or_else(|| "off".to_string(), |v| v.to_string()),
+            Setting::StopTokens => {
+                if s.stop_token.is_empty() {
+                    "(none)".to_string()
+                } else {
+                    s.stop_token.join(",")
+                }
+            }
+            Setting::MoeTopK => s
+                .moe_top_k
+                .map_or_else(|| "default".to_string(), |v| v.to_string()),
+            Setting::MoeNormRescale => on_off(s.moe_norm_rescale),
+            Setting::ExpertCacheMb => s
+                .expert_cache_mb
+                .map_or_else(|| "auto".to_string(), |v| format!("{v} MB")),
+            Setting::PinExpertCache => on_off(s.pin_expert_cache),
+            Setting::ExpertCachePolicy => s
+                .expert_cache_policy
+                .clone()
+                .unwrap_or_else(|| "slru".to_string()),
+            Setting::CacheRoute => on_off(s.cache_route),
+            Setting::ExpertPrefetch => s.expert_prefetch.clone(),
+            Setting::ResidencyBias => s
+                .residency_bias
+                .map_or_else(|| "0.0".to_string(), |v| format!("{v:.2}")),
+            Setting::PleOffload => s.ple_offload.clone(),
+            Setting::PleCacheMb => s
+                .ple_cache_mb
+                .map_or_else(|| "auto".to_string(), |v| format!("{v} MB")),
+            Setting::LoopLayers => s.loop_layers.clone().unwrap_or_else(|| "(none)".to_string()),
         }
     }
 }
@@ -997,12 +1352,12 @@ impl InferenceTab {
         is_selected: bool,
     ) -> Vec<Line<'static>> {
         let mut lines = Vec::new();
-        let code_style = THEME.text_dim;
-        let code_fence_style = THEME.text_muted;
+        let code_style = theme().text_dim;
+        let code_fence_style = theme().text_muted;
         let role_style = match msg.role {
-            ChatRole::System => THEME.text_muted,
-            ChatRole::User => THEME.text_success,
-            ChatRole::Assistant => THEME.text_bright,
+            ChatRole::System => theme().text_muted,
+            ChatRole::User => theme().text_success,
+            ChatRole::Assistant => theme().text_bright,
         };
         let role_style = if is_selected {
             role_style.add_modifier(ratatui::style::Modifier::REVERSED)
@@ -1019,7 +1374,7 @@ impl InferenceTab {
         match msg.role {
             ChatRole::Assistant if msg.content.is_empty() => {
                 if generating {
-                    lines.push(Line::from(Span::styled("  ...", THEME.text_muted)));
+                    lines.push(Line::from(Span::styled("  ...", theme().text_muted)));
                 }
             }
             ChatRole::Assistant => {
@@ -1027,34 +1382,34 @@ impl InferenceTab {
                 if let Some(think_text) = thinking {
                     lines.push(Line::from(Span::styled(
                         "  --- thinking ---",
-                        THEME.text_muted,
+                        theme().text_muted,
                     )));
                     for line in think_text.lines() {
                         for w in wrap_text(line, text_width) {
-                            lines.push(Line::from(Span::styled(format!("  {w}"), THEME.text_dim)));
+                            lines.push(Line::from(Span::styled(format!("  {w}"), theme().text_dim)));
                         }
                     }
                     lines.push(Line::from(Span::styled(
                         "  --- response ---",
-                        THEME.text_muted,
+                        theme().text_muted,
                     )));
                 }
                 render_markdown_content(
                     response,
                     text_width,
                     &mut lines,
-                    THEME.text,
+                    theme().text,
                     code_style,
                     code_fence_style,
                 );
                 if response.is_empty() && generating && thinking.is_some() {
-                    lines.push(Line::from(Span::styled("  ...", THEME.text_muted)));
+                    lines.push(Line::from(Span::styled("  ...", theme().text_muted)));
                 }
             }
             ChatRole::User | ChatRole::System => {
                 for line in msg.content.lines() {
                     for w in wrap_text(line, text_width) {
-                        lines.push(Line::from(Span::styled(format!("  {w}"), THEME.text)));
+                        lines.push(Line::from(Span::styled(format!("  {w}"), theme().text)));
                     }
                 }
             }
@@ -1067,7 +1422,7 @@ impl InferenceTab {
                     msg.tokens.unwrap_or(0),
                     tok_sec
                 ),
-                THEME.text_muted,
+                theme().text_muted,
             )));
         }
         lines.push(Line::from(""));
@@ -1258,12 +1613,19 @@ fn wrap_text(text: &str, max_width: usize) -> Vec<String> {
 
 impl Widget for &mut InferenceTab {
     fn render(self, area: Rect, buf: &mut Buffer) {
+        let default_w = if self.focus == InferenceFocus::Settings {
+            34
+        } else {
+            30
+        };
+        self.render_with_sidebar_width(area, buf, default_w);
+    }
+}
+
+impl InferenceTab {
+    pub fn render_with_sidebar_width(&mut self, area: Rect, buf: &mut Buffer, sidebar_w: u16) {
         if self.sidebar_visible && area.width > 50 {
-            let sidebar_width = if self.focus == InferenceFocus::Settings {
-                34
-            } else {
-                30
-            };
+            let sidebar_width = sidebar_w.clamp(24, area.width.saturating_sub(24).max(24));
             let [chat_area, sidebar_area] =
                 Layout::horizontal([Constraint::Fill(1), Constraint::Length(sidebar_width)])
                     .areas(area);
@@ -1272,6 +1634,13 @@ impl Widget for &mut InferenceTab {
             self.render_messages(messages_area, buf);
             self.render_input(input_area, buf);
             self.render_settings(sidebar_area, buf);
+            publish(
+                Rect::new(sidebar_area.x.saturating_sub(1), area.y, 2, area.height),
+                HitTarget::Divider {
+                    id: DividerId::ChatSidebar,
+                    vertical: true,
+                },
+            );
         } else {
             let [messages_area, input_area] =
                 Layout::vertical([Constraint::Fill(1), Constraint::Length(3)]).areas(area);
@@ -1292,28 +1661,29 @@ impl InferenceTab {
         let block = focusable_block(title, browsing);
         let inner = block.inner(area);
         block.render(area, buf);
+        publish(area, HitTarget::Pane(PaneId::ChatMessages));
 
         if self.messages.is_empty() {
             let help = vec![
                 Line::from(""),
-                Line::from(Span::styled("  No messages yet.", THEME.text_muted)),
+                Line::from(Span::styled("  No messages yet.", theme().text_muted)),
                 Line::from(""),
                 Line::from(Span::styled(
                     "  1. Select a model with Ctrl+P",
-                    THEME.text_dim,
+                    theme().text_dim,
                 )),
                 Line::from(Span::styled(
                     "  2. Type a message and press Enter",
-                    THEME.text_dim,
+                    theme().text_dim,
                 )),
                 Line::from(""),
                 Line::from(Span::styled(
                     "  Ctrl+S: settings  Ctrl+H: sidebar  Ctrl+B: browse/yank  Ctrl+L: clear",
-                    THEME.text_muted,
+                    theme().text_muted,
                 )),
                 Line::from(Span::styled(
                     "  Ctrl+E: edit system prompt",
-                    THEME.text_muted,
+                    theme().text_muted,
                 )),
             ];
             Paragraph::new(help).render(inner, buf);
@@ -1321,6 +1691,28 @@ impl InferenceTab {
         }
 
         let chat_lines = self.build_chat_lines(inner.width);
+        // Track message header rows for click-to-copy hit testing.
+        let mut msg_row_ranges: Vec<(usize, usize, usize)> = Vec::new();
+        {
+            let mut cursor_y = 0usize;
+            for (msg_idx, msg) in self.messages.iter().enumerate() {
+                let len = self
+                    .cached_turns
+                    .get(msg_idx)
+                    .map(|c| c.lines.len())
+                    .unwrap_or_else(|| {
+                        Self::format_chat_turn(
+                            msg,
+                            self.generating,
+                            inner.width.saturating_sub(4) as usize,
+                            self.selected_message == Some(msg_idx),
+                        )
+                        .len()
+                    });
+                msg_row_ranges.push((msg_idx, cursor_y, cursor_y + len));
+                cursor_y += len;
+            }
+        }
         let total = chat_lines.len();
         let height = inner.height as usize;
         let max_scroll = total.saturating_sub(height);
@@ -1335,12 +1727,35 @@ impl InferenceTab {
             .collect();
         Paragraph::new(visible).render(inner, buf);
 
+        for (msg_idx, start, end) in msg_row_ranges {
+            let vis_start = start.saturating_sub(self.message_scroll);
+            let vis_end = end.saturating_sub(self.message_scroll).min(height);
+            if vis_end > vis_start && end > self.message_scroll {
+                let rect = Rect::new(
+                    inner.x,
+                    inner.y + vis_start as u16,
+                    inner.width.saturating_sub(1),
+                    (vis_end - vis_start) as u16,
+                );
+                publish(rect, HitTarget::ChatMessage(msg_idx));
+            }
+        }
+
         if total > height {
             let mut scrollbar_state = ScrollbarState::new(max_scroll).position(self.message_scroll);
             Scrollbar::new(ScrollbarOrientation::VerticalRight).render(
                 inner,
                 buf,
                 &mut scrollbar_state,
+            );
+            let sb_rect = Rect::new(inner.right().saturating_sub(1), inner.y, 1, inner.height);
+            publish(
+                sb_rect,
+                HitTarget::Scrollbar {
+                    target: ScrollTarget::ChatMessages,
+                    area: sb_rect,
+                    max_scroll,
+                },
             );
         }
     }
@@ -1357,14 +1772,14 @@ impl InferenceTab {
         let block = focusable_block(title, focused);
 
         let (text, style) = if self.input_buffer.is_empty() && !self.generating {
-            ("Type a message...".to_string(), THEME.text_muted)
+            ("Type a message...".to_string(), theme().text_muted)
         } else if focused {
             // A cursor, so the person can see where typing goes.
             let mut shown = self.input_buffer.clone();
             shown.insert(self.cursor_position, '▏');
-            (shown, THEME.text)
+            (shown, theme().text)
         } else {
-            (self.input_buffer.clone(), THEME.text)
+            (self.input_buffer.clone(), theme().text)
         };
         // One line of input: show the end of it, where typing is.
         let width = area.width.saturating_sub(2) as usize;
@@ -1375,6 +1790,7 @@ impl InferenceTab {
             .style(style)
             .block(block)
             .render(area, buf);
+        publish(area, HitTarget::ChatInput);
     }
 
     fn render_settings(&mut self, area: Rect, buf: &mut Buffer) {
@@ -1382,6 +1798,7 @@ impl InferenceTab {
         let block = focusable_block(" Settings ", focused);
         let inner = block.inner(area);
         block.render(area, buf);
+        publish(area, HitTarget::Pane(PaneId::ChatSettings));
 
         let model_label = self.model_id.as_deref().unwrap_or("(none)");
         let max_width = inner.width.saturating_sub(10) as usize;
@@ -1393,29 +1810,21 @@ impl InferenceTab {
             model_label.to_string()
         };
         let mut lines: Vec<Line<'_>> = vec![Line::from(vec![
-            Span::styled("  Model: ", THEME.kv_key),
-            Span::styled(model_text, THEME.kv_value),
+            Span::styled("  Model: ", theme().kv_key),
+            Span::styled(model_text, theme().kv_value),
         ])];
         if let Some(profile) = &self.model_profile {
-            let tag = if profile.capabilities.chat_vision {
-                format!("{} [vision]", profile.family)
-            } else {
-                profile.family.clone()
-            };
-            lines.push(Line::from(vec![
-                Span::styled(" Family: ", THEME.kv_key),
-                Span::styled(tag, THEME.text_dim),
-            ]));
+            lines.push(profile_strip_line(profile, inner.width as usize));
         }
         lines.push(Line::from(vec![
-            Span::styled(" System: ", THEME.kv_key),
+            Span::styled(" System: ", theme().kv_key),
             Span::styled(
                 if self.spec.system.as_deref().is_some_and(|s| !s.is_empty()) {
                     "set (Ctrl+E)"
                 } else {
                     "none (Ctrl+E)"
                 },
-                THEME.text_dim,
+                theme().text_dim,
             ),
         ]));
         lines.push(Line::from(""));
@@ -1423,20 +1832,30 @@ impl InferenceTab {
         let visible = self.visible_settings();
         let selected_idx = self.settings_selected.min(visible.len().saturating_sub(1));
         let mut selected_row = 0usize;
+        let mut setting_rows: Vec<(usize, usize)> = Vec::with_capacity(visible.len());
         for (i, setting) in visible.iter().enumerate() {
             let selected = focused && i == selected_idx;
+            let row_idx = lines.len();
             if i == selected_idx {
-                selected_row = lines.len();
+                selected_row = row_idx;
             }
+            setting_rows.push((i, row_idx));
             let value_style = if selected {
-                THEME.table_selected
+                theme().table_selected
             } else {
-                THEME.text
+                theme().text
+            };
+            let hint = if !selected {
+                ""
+            } else if setting.is_text_modal() {
+                " [Enter, d]"
+            } else {
+                " [-/+, d]"
             };
             lines.push(Line::from(vec![
-                Span::styled(format!("{:>11}:  ", setting.label()), THEME.kv_key),
+                Span::styled(format!("{:>12}: ", setting.label()), theme().kv_key),
                 Span::styled(self.setting_text(*setting), value_style),
-                Span::styled(if selected { " [-/+, d]" } else { "" }, THEME.text_muted),
+                Span::styled(hint, theme().text_muted),
             ]));
         }
         let backend = InferenceBackend::ALL
@@ -1446,10 +1865,10 @@ impl InferenceTab {
             .unwrap_or(InferenceBackend::Auto);
         lines.push(Line::from(""));
         lines.push(Line::from(vec![
-            Span::styled("  ", THEME.text_muted),
-            Span::styled(backend.label(), THEME.kv_value),
-            Span::styled(" — ", THEME.text_muted),
-            Span::styled(backend.description(), THEME.text_muted),
+            Span::styled("  ", theme().text_muted),
+            Span::styled(backend.label(), theme().kv_value),
+            Span::styled(" — ", theme().text_muted),
+            Span::styled(backend.description(), theme().text_muted),
         ]));
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
@@ -1458,11 +1877,11 @@ impl InferenceTab {
             } else {
                 " Ctrl+S: edit settings"
             },
-            THEME.text_muted,
+            theme().text_muted,
         )));
         lines.push(Line::from(Span::styled(
             " Ctrl+H: hide sidebar",
-            THEME.text_muted,
+            theme().text_muted,
         )));
 
         let height = inner.height as usize;
@@ -1484,9 +1903,29 @@ impl InferenceTab {
             .collect();
         Paragraph::new(visible_lines).render(inner, buf);
 
+        for (setting_idx, row_idx) in setting_rows {
+            if row_idx >= self.settings_scroll && row_idx < self.settings_scroll + height {
+                let y = inner.y + (row_idx - self.settings_scroll) as u16;
+                let rect = Rect::new(inner.x, y, inner.width.saturating_sub(1), 1);
+                if !(focused && setting_idx == selected_idx) && is_hovered(rect) {
+                    buf.set_style(rect, theme().hover);
+                }
+                publish(rect, HitTarget::ChatSetting(setting_idx));
+            }
+        }
+
         if total > height {
             let mut sb = ScrollbarState::new(max_scroll).position(self.settings_scroll);
             Scrollbar::new(ScrollbarOrientation::VerticalRight).render(inner, buf, &mut sb);
+            let sb_rect = Rect::new(inner.right().saturating_sub(1), inner.y, 1, inner.height);
+            publish(
+                sb_rect,
+                HitTarget::Scrollbar {
+                    target: ScrollTarget::ChatSettings,
+                    area: sb_rect,
+                    max_scroll,
+                },
+            );
         }
     }
 }
@@ -1546,7 +1985,7 @@ mod tests {
         // The old command line ended in a `--show-thinking` the CLI no longer
         // has, so no message could be sent at all.
         let mut tab = InferenceTab::new();
-        for i in 0..SETTINGS.len() {
+        for i in 0..tab.visible_settings().len() {
             tab.settings_selected = i;
             tab.increment_setting();
         }
@@ -1778,7 +2217,11 @@ mod tests {
     #[test]
     fn profile_filtering_hides_unsupported_inference_settings_and_clear_chat_resets() {
         let mut tab = InferenceTab::new();
-        assert_eq!(tab.visible_settings().len(), SETTINGS.len());
+        let default_visible = tab.visible_settings();
+        assert!(!default_visible.contains(&Setting::MoeTopK));
+        assert!(!default_visible.contains(&Setting::PleOffload));
+        assert!(!default_visible.contains(&Setting::LoopLayers));
+        assert!(!default_visible.contains(&Setting::IsqImatrix));
 
         let mut llama_profile = pmetal_core::ModelProfile {
             category: pmetal_core::ModelCategory::Llm,
@@ -1790,11 +2233,26 @@ mod tests {
         assert!(!visible.contains(&Setting::AneWeights));
         assert!(!visible.contains(&Setting::Mtp));
         assert!(!visible.contains(&Setting::Reasoning));
+        assert!(!visible.contains(&Setting::ThinkingBudget));
 
         llama_profile.capabilities.ane = true;
         llama_profile.capabilities.mtp = true;
         llama_profile.capabilities.reasoning_effort = true;
+        llama_profile.capabilities.thinking = true;
+        llama_profile.capabilities.moe = true;
+        llama_profile.capabilities.ple = true;
+        llama_profile.capabilities.looped_depth = true;
+        tab.set_model_profile(Some(llama_profile.clone()));
+        let expanded = tab.visible_settings();
+        assert!(expanded.contains(&Setting::ThinkingBudget));
+        assert!(expanded.contains(&Setting::MoeTopK));
+        assert!(expanded.contains(&Setting::PleOffload));
+        assert!(expanded.contains(&Setting::LoopLayers));
         tab.set_model_profile(Some(llama_profile));
+        tab.spec.isq = Some("q4".into());
+        tab.spec.pld = true;
+        tab.spec.json = true;
+        tab.spec.moe_top_k = Some(4);
         assert_eq!(tab.visible_settings().len(), SETTINGS.len());
 
         tab.add_user_message("hello");

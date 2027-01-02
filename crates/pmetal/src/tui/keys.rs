@@ -1,8 +1,7 @@
 //! The key bindings, written down once.
 //!
-//! The footer, the help overlay and the tests all read these tables, so what
-//! the interface tells a person a key does is what the handlers in `app` do
-//! (a test checks the tables against the handlers by pressing the keys).
+//! The footer, the help overlay, and tests all read these tables, so every
+//! documented key stays aligned with the handlers in `app`.
 
 use crate::tui::tabs::Tab;
 
@@ -25,7 +24,13 @@ const fn bind(keys: &'static str, help: &'static str, footer: Option<&'static st
 pub const GLOBAL: &[Binding] = &[
     bind("?", "Show / hide this help", Some("help")),
     bind("Tab / Shift+Tab", "Next / previous tab", Some("switch")),
-    bind("Ctrl+P", "Go to any tab (type to filter)", Some("tabs")),
+    bind("[ / ]", "Previous / next category group", None),
+    bind(
+        "Ctrl+P",
+        "Open command palette (tabs, models, recipes, actions)",
+        Some("palette"),
+    ),
+    bind("T", "Switch theme (live preview)", Some("theme")),
     bind("Alt+1..9", "Jump to tab 1..9", None),
     bind(
         "Ctrl+C",
@@ -54,6 +59,7 @@ const FORM: &[Binding] = &[
         Some("edit/pick"),
     ),
     bind("Left / Right", "Cycle an option backwards / forwards", None),
+    bind("/", "Filter form options", Some("filter")),
     bind("S", "Review and start the job", Some("start")),
     bind("x", "Stop the running job", Some("stop")),
     bind("PgUp / PgDn", "Scroll the log", None),
@@ -68,6 +74,8 @@ const TRAINING: &[Binding] = &[
         Some("edit/pick"),
     ),
     bind("Left / Right", "Cycle an option backwards / forwards", None),
+    bind("/", "Filter form options", Some("filter")),
+    bind("P", "Apply a recipe preset", Some("recipes")),
     bind("S", "Review and start the job", Some("start")),
     bind("x", "Stop the running job", Some("stop")),
     bind(
@@ -76,6 +84,22 @@ const TRAINING: &[Binding] = &[
         Some("set LR"),
     ),
     bind("C", "Save checkpoint for the running job", None),
+];
+
+const SERVE: &[Binding] = &[
+    bind("j / k", "Move between fields", Some("navigate")),
+    bind(
+        "Enter",
+        "Edit, cycle or pick the field's value",
+        Some("edit/pick"),
+    ),
+    bind("Left / Right", "Cycle an option backwards / forwards", None),
+    bind("/", "Filter form options", Some("filter")),
+    bind("P", "Apply a recipe preset", Some("recipes")),
+    bind("S", "Review and start the job", Some("start")),
+    bind("x", "Stop the running job", Some("stop")),
+    bind("PgUp / PgDn", "Scroll the log", None),
+    bind("End", "Follow the log again", None),
 ];
 
 const DASHBOARD: &[Binding] = &[
@@ -99,6 +123,11 @@ const MODELS: &[Binding] = &[
 
 const DATASETS: &[Binding] = &[
     bind("j / k", "Move between datasets", Some("navigate")),
+    bind("p", "Preview samples form", Some("preview")),
+    bind("f", "Filter dataset form", Some("filter")),
+    bind("s", "Split dataset form", Some("split")),
+    bind("t", "Apply chat template form", Some("template")),
+    bind("F", "Show supported formats & templates", None),
     bind("c", "Convert to pmetal JSONL", Some("convert")),
     bind("I", "Analyze selected dataset statistics", None),
     bind("V", "Validate selected dataset format", None),
@@ -131,6 +160,19 @@ const JOBS: &[Binding] = &[
     bind("R", "Rescan finished runs", Some("rescan")),
 ];
 
+const CLUSTER: &[Binding] = &[
+    bind("r", "Probe local RDMA / Thunderbolt 5", Some("probe")),
+    bind("s", "Run cluster status report", Some("status")),
+    bind("p", "Run placement preview", Some("preview")),
+    bind("u", "Open ClusterUp form", Some("up")),
+];
+
+const PLUGINS: &[Binding] = &[
+    bind("d", "Run doctor checks", Some("doctor")),
+    bind("y", "Copy MCP JSON snippet", Some("copy MCP")),
+    bind("R", "Refresh plugin & config status", Some("refresh")),
+];
+
 const NONE: &[Binding] = &[];
 
 /// The bindings specific to `tab`.
@@ -152,12 +194,14 @@ pub fn tab_bindings(tab: Tab) -> &'static [Binding] {
         | Tab::TrainDiffusion
         | Tab::TrainTts
         | Tab::TrainAsr => TRAINING,
+        Tab::Serve => SERVE,
         Tab::Inference => INFERENCE,
         Tab::Jobs => JOBS,
+        Tab::Cluster => CLUSTER,
+        Tab::Plugins => PLUGINS,
         Tab::Tokenize
         | Tab::Dflash
         | Tab::Decide
-        | Tab::Serve
         | Tab::Speak
         | Tab::Transcribe
         | Tab::Image
@@ -170,26 +214,31 @@ pub fn tab_bindings(tab: Tab) -> &'static [Binding] {
         | Tab::Imatrix
         | Tab::PackExperts
         | Tab::Merge
+        | Tab::Verify
+        | Tab::Upload
         | Tab::Bench
+        | Tab::BenchWorkload
+        | Tab::BenchCorpus
+        | Tab::BenchGen
+        | Tab::BenchGdn
         | Tab::Eval
-        | Tab::Ollama => FORM,
+        | Tab::Ollama
+        | Tab::ClusterUp => FORM,
     }
 }
 
 /// The footer's `(key, label)` pairs for `tab`: its own, then the global ones
-/// that have a footer label. The inference tab owns `q` (it is typed text), so
-/// quitting is its Ctrl+Q.
+/// that have a footer label. The inference tab owns printable keys (`q`, `T`, `[`, `]`).
 pub fn footer_items(tab: Tab) -> Vec<(&'static str, &'static str)> {
     let own = tab_bindings(tab).iter();
     let global = GLOBAL
         .iter()
-        .filter(|b| !(tab == Tab::Inference && matches!(b.keys, "q" | "Ctrl+P")));
+        .filter(|b| !(tab == Tab::Inference && matches!(b.keys, "q" | "Ctrl+P" | "T")));
     own.chain(global)
         .filter_map(|b| b.footer.map(|label| (footer_key(b.keys), label)))
         .collect()
 }
 
-/// The short form of a binding's keys for the footer (`j / k` -> `jk`).
 fn footer_key(keys: &'static str) -> &'static str {
     match keys {
         "j / k" => "jk",

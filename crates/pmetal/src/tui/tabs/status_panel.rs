@@ -5,9 +5,10 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Gauge, Paragraph, Sparkline, Widget, Wrap};
 
+use crate::tui::mouse::{DividerId, HitTarget, publish};
 use crate::tui::tabs::dashboard::{Telemetry, render_timing};
 use crate::tui::tabs::panel::{JobPanel, RunState};
-use crate::tui::theme::{THEME, chart};
+use crate::tui::theme::{theme, chart};
 use crate::tui::widgets::{StatusTone, format_duration, status_line};
 
 /// The tone and word for a run state.
@@ -32,7 +33,7 @@ pub fn status_lines(panel: &JobPanel) -> Vec<Line<'static>> {
             lines.push(Line::from(""));
             lines.push(Line::from(Span::styled(
                 "  Enter edits a field, S starts the job, x stops it",
-                THEME.text_muted,
+                theme().text_muted,
             )));
         }
         RunState::Running { since, phase } => {
@@ -41,7 +42,7 @@ pub fn status_lines(panel: &JobPanel) -> Vec<Line<'static>> {
             if let Some(phase) = phase {
                 lines.push(Line::from(Span::styled(
                     format!("  {phase}"),
-                    THEME.text_warning,
+                    theme().text_warning,
                 )));
             }
         }
@@ -54,12 +55,12 @@ pub fn status_lines(panel: &JobPanel) -> Vec<Line<'static>> {
             for line in message.lines().take(6) {
                 lines.push(Line::from(Span::styled(
                     format!("  {line}"),
-                    THEME.text_error,
+                    theme().text_error,
                 )));
             }
             lines.push(Line::from(Span::styled(
                 "  The log has the job's output",
-                THEME.text_muted,
+                theme().text_muted,
             )));
         }
         RunState::Stopped => {
@@ -73,9 +74,9 @@ pub fn status_lines(panel: &JobPanel) -> Vec<Line<'static>> {
 pub fn render_status_box(lines: Vec<Line<'static>>, area: Rect, buf: &mut Buffer) {
     let block = Block::default()
         .title(" Status ")
-        .title_style(THEME.block_title)
+        .title_style(theme().block_title)
         .borders(Borders::ALL)
-        .border_style(THEME.block);
+        .border_style(theme().block);
     let inner = block.inner(area);
     block.render(area, buf);
     Paragraph::new(lines)
@@ -94,8 +95,22 @@ pub fn render_standard(
     extra: Vec<Line<'static>>,
     log_title: &str,
 ) {
+    render_standard_split(panel, area, buf, status_height, extra, log_title, 55);
+}
+
+pub fn render_standard_split(
+    panel: &mut JobPanel,
+    area: Rect,
+    buf: &mut Buffer,
+    status_height: u16,
+    extra: Vec<Line<'static>>,
+    log_title: &str,
+    split_pct: u16,
+) {
+    let pct = split_pct.clamp(25, 75);
     let [config_area, right_area] =
-        Layout::horizontal([Constraint::Percentage(55), Constraint::Percentage(45)]).areas(area);
+        Layout::horizontal([Constraint::Percentage(pct), Constraint::Percentage(100 - pct)])
+            .areas(area);
     panel
         .form
         .render_list(config_area, buf, &format!("{} Configuration", panel.title));
@@ -105,6 +120,13 @@ pub fn render_standard(
     lines.extend(extra);
     render_status_box(lines, status_area, buf);
     panel.log.render(log_area, buf, log_title);
+    publish(
+        Rect::new(config_area.right().saturating_sub(1), area.y, 2, area.height),
+        HitTarget::Divider {
+            id: DividerId::FormSplit,
+            vertical: true,
+        },
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -120,20 +142,20 @@ pub fn render_training_status(
     buf: &mut Buffer,
 ) {
     let (title, title_style) = match &panel.run {
-        RunState::Running { .. } => (" Training Monitor ", THEME.status_running),
-        RunState::Completed { .. } => (" Training Complete ", THEME.status_success),
-        RunState::Failed(_) => (" Training Failed ", THEME.status_error),
-        RunState::Stopped => (" Training Stopped ", THEME.status_idle),
-        RunState::Idle => (" Status ", THEME.block_title),
+        RunState::Running { .. } => (" Training Monitor ", theme().status_running),
+        RunState::Completed { .. } => (" Training Complete ", theme().status_success),
+        RunState::Failed(_) => (" Training Failed ", theme().status_error),
+        RunState::Stopped => (" Training Stopped ", theme().status_idle),
+        RunState::Idle => (" Status ", theme().block_title),
     };
     let block = Block::default()
         .title(title)
         .title_style(title_style)
         .borders(Borders::ALL)
         .border_style(if panel.is_running() {
-            THEME.block_focused
+            theme().block_focused
         } else {
-            THEME.block
+            theme().block
         });
     let inner = block.inner(area);
     block.render(area, buf);
@@ -164,7 +186,7 @@ pub fn render_training_status(
                             m.last_step.unwrap_or(0),
                             m.last_loss.map_or("-".to_string(), |l| format!("{l:.4}"))
                         ),
-                        THEME.text_dim,
+                        theme().text_dim,
                     ))
                     .render(Rect::new(inner.x, y, inner.width, 1), buf);
                 }
@@ -185,11 +207,11 @@ pub fn render_training_status(
                 _ => String::new(),
             };
             let headline = vec![
-                Span::styled("  ", THEME.text),
-                Span::styled("● Running", THEME.status_running),
+                Span::styled("  ", theme().text),
+                Span::styled("● Running", theme().status_running),
                 Span::styled(
                     format!("  {}", format_duration(since.elapsed())),
-                    THEME.text_dim,
+                    theme().text_dim,
                 ),
                 Span::styled(
                     if epoch.is_empty() {
@@ -197,7 +219,7 @@ pub fn render_training_status(
                     } else {
                         format!("  |  {epoch}")
                     },
-                    THEME.status_running,
+                    theme().status_running,
                 ),
             ];
             let mut lines = vec![Line::from(headline), Line::from("")];
@@ -215,7 +237,7 @@ pub fn render_training_status(
                     Gauge::default()
                         .gauge_style(chart(1))
                         .ratio(*ratio)
-                        .label(Span::styled(label.clone(), THEME.text))
+                        .label(Span::styled(label.clone(), theme().text))
                         .render(
                             Rect::new(
                                 stats_area.x + 1,
@@ -229,38 +251,38 @@ pub fn render_training_status(
                 lines.push(Line::from(""));
             } else if m.last_step.is_some() {
                 lines.push(Line::from(vec![
-                    Span::styled("  Step:     ", THEME.kv_key),
-                    Span::styled(format!("{step}"), THEME.kv_value),
+                    Span::styled("  Step:     ", theme().kv_key),
+                    Span::styled(format!("{step}"), theme().kv_value),
                 ]));
             } else if let Some(phase) = phase {
                 lines.push(Line::from(Span::styled(
                     format!("  {phase}"),
-                    THEME.text_warning,
+                    theme().text_warning,
                 )));
             } else {
                 lines.push(Line::from(Span::styled(
                     "  Waiting for the first step…",
-                    THEME.text_muted,
+                    theme().text_muted,
                 )));
             }
             if let Some(loss) = m.last_loss {
                 let trend = trend_of(steps);
                 lines.push(Line::from(vec![
-                    Span::styled("  Loss:     ", THEME.kv_key),
-                    Span::styled(format!("{loss:.4}"), THEME.kv_value),
-                    Span::styled(trend, THEME.text_dim),
+                    Span::styled("  Loss:     ", theme().kv_key),
+                    Span::styled(format!("{loss:.4}"), theme().kv_value),
+                    Span::styled(trend, theme().text_dim),
                 ]));
             }
             if let Some(lr) = m.last_lr {
                 lines.push(Line::from(vec![
-                    Span::styled("  LR:       ", THEME.kv_key),
-                    Span::styled(format!("{lr:.2e}"), THEME.kv_value),
+                    Span::styled("  LR:       ", theme().kv_key),
+                    Span::styled(format!("{lr:.2e}"), theme().kv_value),
                 ]));
             }
             if let Some(tps) = m.tokens_per_second {
                 lines.push(Line::from(vec![
-                    Span::styled("  Tok/sec:  ", THEME.kv_key),
-                    Span::styled(format!("{tps:.0}"), THEME.kv_value),
+                    Span::styled("  Tok/sec:  ", theme().kv_key),
+                    Span::styled(format!("{tps:.0}"), theme().kv_value),
                 ]));
             }
             Paragraph::new(lines)
@@ -277,7 +299,7 @@ pub fn render_training_status(
             render_timing(steps.last(), steps, timing_area, buf);
             Line::from(Span::styled(
                 "  Press x to stop  |  L: set LR  |  C: save ckpt",
-                THEME.text_dim,
+                theme().text_dim,
             ))
             .render(hint_area, buf);
         }
@@ -286,26 +308,26 @@ pub fn render_training_status(
                 Layout::vertical([Constraint::Length(8), Constraint::Fill(1)]).areas(inner);
             let value = |v: Option<f64>| v.map_or("-".to_string(), |v| format!("{v:.4}"));
             let lines = vec![
-                Line::from(Span::styled("  ✓ Completed", THEME.status_success)),
+                Line::from(Span::styled("  ✓ Completed", theme().status_success)),
                 Line::from(""),
                 Line::from(vec![
-                    Span::styled("  Steps:      ", THEME.kv_key),
+                    Span::styled("  Steps:      ", theme().kv_key),
                     Span::styled(
                         m.last_step.map_or("-".to_string(), |s| s.to_string()),
-                        THEME.kv_value,
+                        theme().kv_value,
                     ),
                 ]),
                 Line::from(vec![
-                    Span::styled("  Final loss: ", THEME.kv_key),
-                    Span::styled(value(m.last_loss), THEME.text_success),
+                    Span::styled("  Final loss: ", theme().kv_key),
+                    Span::styled(value(m.last_loss), theme().text_success),
                 ]),
                 Line::from(vec![
-                    Span::styled("  Eval loss:  ", THEME.kv_key),
-                    Span::styled(value(m.eval_loss), THEME.text_dim),
+                    Span::styled("  Eval loss:  ", theme().kv_key),
+                    Span::styled(value(m.eval_loss), theme().text_dim),
                 ]),
                 Line::from(vec![
-                    Span::styled("  Took:       ", THEME.kv_key),
-                    Span::styled(format_duration(*took), THEME.text_dim),
+                    Span::styled("  Took:       ", theme().kv_key),
+                    Span::styled(format_duration(*took), theme().text_dim),
                 ]),
             ];
             Paragraph::new(lines)
@@ -332,9 +354,9 @@ fn render_loss_sparkline(
 ) {
     let block = Block::default()
         .title(title.to_string())
-        .title_style(THEME.block_title)
+        .title_style(theme().block_title)
         .borders(Borders::ALL)
-        .border_style(THEME.block);
+        .border_style(theme().block);
     let values: Vec<f64> = if own { loss.collect() } else { Vec::new() };
     if values.is_empty() {
         block.render(area, buf);

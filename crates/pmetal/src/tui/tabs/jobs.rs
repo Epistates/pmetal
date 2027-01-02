@@ -13,11 +13,12 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Cell, Paragraph, Row, ScrollbarState, TableState, Widget, Wrap};
 
+use crate::tui::mouse::{DividerId, HitTarget, PaneId, ScrollTarget, TableTarget, publish};
 use crate::tui::tabs::{
-    kv_line, panel_block, render_panel, render_table_with_scrollbar, table_next, table_prev,
+    kv_line, panel_block, render_panel, render_table_interactive, table_next, table_prev,
     table_row_style,
 };
-use crate::tui::theme::THEME;
+use crate::tui::theme::theme;
 use crate::tui::widgets::{LogView, format_duration};
 
 /// Finished jobs of this session kept in the list.
@@ -54,12 +55,12 @@ impl LiveJob {
 
     fn status_style(&self) -> ratatui::style::Style {
         match self.status {
-            ProcessStatus::Running | ProcessStatus::Stopping => THEME.status_running,
-            ProcessStatus::Completed { .. } => THEME.status_success,
-            ProcessStatus::Failed { .. } => THEME.status_error,
-            ProcessStatus::Stopped => THEME.status_idle,
-            _ if self.status.is_active() => THEME.status_running,
-            _ => THEME.status_idle,
+            ProcessStatus::Running | ProcessStatus::Stopping => theme().status_running,
+            ProcessStatus::Completed { .. } => theme().status_success,
+            ProcessStatus::Failed { .. } => theme().status_error,
+            ProcessStatus::Stopped => theme().status_idle,
+            _ if self.status.is_active() => theme().status_running,
+            _ => theme().status_idle,
         }
     }
 }
@@ -280,6 +281,20 @@ impl JobsTab {
             job.log.follow();
         }
     }
+
+    pub fn select_row(&mut self, row: usize) {
+        if row < self.rows() {
+            self.table_state.select(Some(row));
+            self.sync_scrollbar();
+        }
+    }
+
+    pub fn scroll_to_offset(&mut self, offset: usize) {
+        let count = self.rows();
+        if count > 0 {
+            *self.table_state.offset_mut() = offset.min(count.saturating_sub(1));
+        }
+    }
 }
 
 impl Default for JobsTab {
@@ -290,11 +305,26 @@ impl Default for JobsTab {
 
 impl Widget for &mut JobsTab {
     fn render(self, area: Rect, buf: &mut Buffer) {
+        self.render_with_split(area, buf, 40);
+    }
+}
+
+impl JobsTab {
+    pub fn render_with_split(&mut self, area: Rect, buf: &mut Buffer, split_pct: u16) {
+        let pct = split_pct.clamp(25, 75);
         let [table_area, detail_area] =
-            Layout::vertical([Constraint::Percentage(40), Constraint::Percentage(60)]).areas(area);
+            Layout::vertical([Constraint::Percentage(pct), Constraint::Percentage(100 - pct)])
+                .areas(area);
 
         self.render_table(table_area, buf);
         self.render_detail(detail_area, buf);
+        publish(
+            Rect::new(area.x, table_area.bottom().saturating_sub(1), area.width, 2),
+            HitTarget::Divider {
+                id: DividerId::JobsSplit,
+                vertical: false,
+            },
+        );
     }
 }
 
@@ -313,14 +343,14 @@ impl JobsTab {
                 "\n  Nothing has run yet. Jobs you start appear here, with their output."
             };
             Paragraph::new(text)
-                .style(THEME.text_muted)
+                .style(theme().text_muted)
                 .block(block)
                 .render(area, buf);
             return;
         }
 
         let header = Row::new(vec!["Job", "What", "Status", "Loss / progress", "When"])
-            .style(THEME.table_header)
+            .style(theme().table_header)
             .height(1);
 
         let mut rows: Vec<Row<'_>> = Vec::new();
@@ -351,7 +381,7 @@ impl JobsTab {
                 Row::new(vec![
                     Cell::new(entry.id.clone()),
                     Cell::new(entry.model.clone()),
-                    Cell::new(Span::styled("Finished", THEME.status_idle)),
+                    Cell::new(Span::styled("Finished", theme().status_idle)),
                     Cell::new(
                         entry
                             .final_loss
@@ -363,7 +393,8 @@ impl JobsTab {
             );
         }
 
-        render_table_with_scrollbar(
+        publish(area, HitTarget::Pane(PaneId::JobsTable));
+        render_table_interactive(
             rows,
             header,
             [
@@ -378,10 +409,12 @@ impl JobsTab {
             buf,
             &mut self.table_state,
             &mut self.scrollbar_state,
+            Some((TableTarget::Jobs, ScrollTarget::JobsTable)),
         );
     }
 
     fn render_detail(&mut self, area: Rect, buf: &mut Buffer) {
+        publish(area, HitTarget::Pane(PaneId::JobsDetail));
         if let Some(i) = self.table_state.selected() {
             if i < self.live.len() {
                 let job = &mut self.live[i];
@@ -389,7 +422,7 @@ impl JobsTab {
                     Layout::horizontal([Constraint::Percentage(35), Constraint::Percentage(65)])
                         .areas(area);
                 render_live_info(job, info_area, buf);
-                job.log.render(log_area, buf, "Log");
+                job.log.render_in_pane(log_area, buf, "Log", PaneId::JobsDetail);
                 return;
             }
         }
@@ -397,13 +430,13 @@ impl JobsTab {
         match self.selected_history() {
             Some(entry) => {
                 let lines = vec![
-                    kv_line("Run:", 8, entry.id.clone(), THEME.kv_value),
-                    kv_line("Model:", 8, entry.model.clone(), THEME.kv_value),
+                    kv_line("Run:", 8, entry.id.clone(), theme().kv_value),
+                    kv_line("Model:", 8, entry.model.clone(), theme().kv_value),
                     kv_line(
                         "Output:",
                         8,
                         entry.output_dir.display().to_string(),
-                        THEME.text_dim,
+                        theme().text_dim,
                     ),
                     kv_line(
                         "Loss:",
@@ -411,12 +444,12 @@ impl JobsTab {
                         entry
                             .final_loss
                             .map_or("not recorded".to_string(), |l| format!("{l:.4}")),
-                        THEME.text_success,
+                        theme().text_success,
                     ),
                     Line::from(""),
                     Line::from(Span::styled(
                         "The output of a run from an earlier session is not kept.",
-                        THEME.text_muted,
+                        theme().text_muted,
                     )),
                 ];
                 Paragraph::new(lines)
@@ -425,7 +458,7 @@ impl JobsTab {
             }
             None => {
                 Paragraph::new("Select a job to see its output")
-                    .style(THEME.text_muted)
+                    .style(theme().text_muted)
                     .render(inner, buf);
             }
         }
@@ -435,41 +468,41 @@ impl JobsTab {
 fn render_live_info(job: &LiveJob, area: Rect, buf: &mut Buffer) {
     let inner = render_panel(" Info ", area, buf);
     let mut lines = vec![
-        kv_line("Job:", 9, job.label.clone(), THEME.kv_value),
+        kv_line("Job:", 9, job.label.clone(), theme().kv_value),
         kv_line("Status:", 9, job.status_word(), job.status_style()),
         kv_line(
             "Elapsed:",
             9,
             format_duration(job.took.unwrap_or_else(|| job.started.elapsed())),
-            THEME.text_dim,
+            theme().text_dim,
         ),
     ];
     if let ProcessStatus::Failed { error, .. } = &job.status {
-        lines.push(kv_line("Error:", 9, error.clone(), THEME.text_error));
+        lines.push(kv_line("Error:", 9, error.clone(), theme().text_error));
     }
     if let Some(phase) = &job.phase {
-        lines.push(kv_line("Phase:", 9, phase.clone(), THEME.text_warning));
+        lines.push(kv_line("Phase:", 9, phase.clone(), theme().text_warning));
     }
     let m = &job.metrics;
     if let Some(step) = m.last_step {
         let steps = m
             .total_steps
             .map_or(step.to_string(), |t| format!("{step}/{t}"));
-        lines.push(kv_line("Step:", 9, steps, THEME.kv_value));
+        lines.push(kv_line("Step:", 9, steps, theme().kv_value));
     }
     if let Some(loss) = m.last_loss {
-        lines.push(kv_line("Loss:", 9, format!("{loss:.4}"), THEME.kv_value));
+        lines.push(kv_line("Loss:", 9, format!("{loss:.4}"), theme().kv_value));
     }
     if let Some(eval) = m.eval_loss {
-        lines.push(kv_line("Eval:", 9, format!("{eval:.4}"), THEME.kv_value));
+        lines.push(kv_line("Eval:", 9, format!("{eval:.4}"), theme().kv_value));
     }
     if let Some(tps) = m.tokens_per_second {
-        lines.push(kv_line("Tok/sec:", 9, format!("{tps:.0}"), THEME.kv_value));
+        lines.push(kv_line("Tok/sec:", 9, format!("{tps:.0}"), theme().kv_value));
     }
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
         job.command.clone(),
-        THEME.text_muted,
+        theme().text_muted,
     )));
     Paragraph::new(lines)
         .wrap(Wrap { trim: false })

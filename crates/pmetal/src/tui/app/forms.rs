@@ -1,6 +1,6 @@
 //! Every tab that runs a job from a form, reached through one trait.
 
-use crate::tui::tabs::{FormTab, OllamaTab, ServeTab, Tab, ToolTab, TrainerTab};
+use crate::tui::tabs::{BenchTab, FormTab, OllamaTab, ServeTab, Tab, ToolTab, TrainerTab};
 
 /// The form tabs. Held apart from the rest of the app so drawing one can
 /// borrow the dashboard's data at the same time.
@@ -33,9 +33,16 @@ pub struct Forms {
     pub imatrix: ToolTab,
     pub pack_experts: ToolTab,
     pub merge: ToolTab,
-    pub bench: crate::tui::tabs::BenchTab,
+    pub verify: ToolTab,
+    pub upload: ToolTab,
+    pub bench: BenchTab,
+    pub bench_workload: ToolTab,
+    pub bench_corpus: ToolTab,
+    pub bench_gen: ToolTab,
+    pub bench_gdn: ToolTab,
     pub eval: ToolTab,
     pub ollama: OllamaTab,
+    pub cluster_up: ToolTab,
 }
 
 impl Forms {
@@ -69,9 +76,16 @@ impl Forms {
             imatrix: ToolTab::imatrix(),
             pack_experts: ToolTab::pack_experts(),
             merge: ToolTab::merge(),
-            bench: crate::tui::tabs::BenchTab::new(),
+            verify: ToolTab::verify(),
+            upload: ToolTab::upload(),
+            bench: BenchTab::new(),
+            bench_workload: ToolTab::bench_workload(),
+            bench_corpus: ToolTab::bench_corpus(),
+            bench_gen: ToolTab::bench_gen(),
+            bench_gdn: ToolTab::bench_gdn(),
             eval: ToolTab::eval(),
             ollama: OllamaTab::new(),
+            cluster_up: ToolTab::cluster_up(),
         }
     }
 
@@ -105,15 +119,24 @@ impl Forms {
             Tab::Imatrix => &self.imatrix,
             Tab::PackExperts => &self.pack_experts,
             Tab::Merge => &self.merge,
+            Tab::Verify => &self.verify,
+            Tab::Upload => &self.upload,
             Tab::Bench => &self.bench,
+            Tab::BenchWorkload => &self.bench_workload,
+            Tab::BenchCorpus => &self.bench_corpus,
+            Tab::BenchGen => &self.bench_gen,
+            Tab::BenchGdn => &self.bench_gdn,
             Tab::Eval => &self.eval,
             Tab::Ollama => &self.ollama,
+            Tab::ClusterUp => &self.cluster_up,
             Tab::Dashboard
             | Tab::Device
             | Tab::Models
             | Tab::Datasets
             | Tab::Inference
-            | Tab::Jobs => {
+            | Tab::Jobs
+            | Tab::Cluster
+            | Tab::Plugins => {
                 return None;
             }
         })
@@ -149,28 +172,35 @@ impl Forms {
             Tab::Imatrix => &mut self.imatrix,
             Tab::PackExperts => &mut self.pack_experts,
             Tab::Merge => &mut self.merge,
+            Tab::Verify => &mut self.verify,
+            Tab::Upload => &mut self.upload,
             Tab::Bench => &mut self.bench,
+            Tab::BenchWorkload => &mut self.bench_workload,
+            Tab::BenchCorpus => &mut self.bench_corpus,
+            Tab::BenchGen => &mut self.bench_gen,
+            Tab::BenchGdn => &mut self.bench_gdn,
             Tab::Eval => &mut self.eval,
             Tab::Ollama => &mut self.ollama,
+            Tab::ClusterUp => &mut self.cluster_up,
             Tab::Dashboard
             | Tab::Device
             | Tab::Models
             | Tab::Datasets
             | Tab::Inference
-            | Tab::Jobs => {
+            | Tab::Jobs
+            | Tab::Cluster
+            | Tab::Plugins => {
                 return None;
             }
         })
     }
 
-    /// Every form tab, in the order the tab bar lists them.
     pub fn each(&self) -> impl Iterator<Item = (Tab, &dyn FormTab)> {
         Tab::ALL
             .iter()
             .filter_map(|&tab| self.get(tab).map(|form| (tab, form)))
     }
 
-    /// Visit every form tab.
     pub fn for_each_mut(&mut self, mut visit: impl FnMut(Tab, &mut dyn FormTab)) {
         for &tab in Tab::ALL {
             if let Some(form) = self.get_mut(tab) {

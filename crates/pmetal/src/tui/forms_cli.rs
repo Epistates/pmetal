@@ -9,11 +9,12 @@
 
 use pmetal_core::JobFields;
 use pmetal_core::jobs::{
-    BenchSpec, ComposeSpec, DecideSpec, DflashSpec, DistillSpec, EmbedTrainSpec, EvalSpec,
-    FuseSpec, GrpoSpec, ImageSpec, ImatrixSpec, MergeSpec, PackExpertsSpec, PreferenceSpec,
-    PretrainSpec, QuantizeSpec, RlkdSpec, ServeSpec, SpeakSpec, Spec, TokenizeSpec, TrainAsrSpec,
-    TrainDiffusionSpec, TrainDraftSpec, TrainMtpSpec, TrainSpec, TrainTtsSpec, TranscribeSpec,
-    UpscaleSpec, VideoSpec, VocodeSpec,
+    BenchCorpusSpec, BenchGdnSpec, BenchGenSpec, BenchSpec, BenchWorkloadSpec, ClusterUpSpec,
+    ComposeSpec, DecideSpec, DflashSpec, DistillSpec, EmbedTrainSpec, EvalSpec, FuseSpec, GrpoSpec,
+    ImageSpec, ImatrixSpec, MergeSpec, PackExpertsSpec, PreferenceSpec, PretrainSpec, QuantizeSpec,
+    RlkdSpec, ServeSpec, SpeakSpec, Spec, TokenizeSpec, TrainAsrSpec, TrainDiffusionSpec,
+    TrainDraftSpec, TrainMtpSpec, TrainSpec, TrainTtsSpec, TranscribeSpec, UploadSpec, UpscaleSpec,
+    VerifySpec, VideoSpec, VocodeSpec,
 };
 use serde_json::{Value, json};
 
@@ -123,6 +124,9 @@ fn filled() -> Forms {
     set(&mut f.merge, "Output Dir", "merged");
     f.eval.on_pick("Model", model("org/Base"));
     f.eval.on_pick("Dataset", Pick::Dataset("eval.jsonl"));
+    f.verify.on_pick("Model", model("org/Base"));
+    set(&mut f.upload, "Local Directory", "./output/adapter");
+    set(&mut f.upload, "Target Repo", "org/my-adapter");
     set(&mut f.ollama, "Base Model", "/m.gguf");
     f
 }
@@ -227,7 +231,14 @@ fn every_spec_flag_is_on_the_form_or_left_off_for_a_stated_reason() {
     check!(PackExpertsSpec);
     check!(MergeSpec);
     check!(EvalSpec);
+    check!(VerifySpec);
+    check!(UploadSpec);
     check!(BenchSpec);
+    check!(BenchWorkloadSpec);
+    check!(BenchCorpusSpec);
+    check!(BenchGenSpec);
+    check!(BenchGdnSpec);
+    check!(ClusterUpSpec);
     assert!(
         surprises.is_empty(),
         "flags with no field on their form and no stated reason: {surprises:?}"
@@ -563,9 +574,8 @@ fn what_the_cli_reads_from_each_form_is_the_spec_the_form_built() {
 }
 
 #[test]
-fn a_benchmark_form_reads_back_in_both_modes() {
+fn a_benchmark_form_reads_back_for_basic_and_workload() {
     let mut f = filled();
-    set(&mut f.bench, "Mode", "basic");
     set(&mut f.bench, "Batch Size", "2");
     set(&mut f.bench, "Seq Len", "256");
     let plan = f.bench.plan().unwrap();
@@ -579,15 +589,14 @@ fn a_benchmark_form_reads_back_in_both_modes() {
     );
     assert_eq!(form_spec::<BenchSpec>(&f.bench, &parsed), parsed);
 
-    set(&mut f.bench, "Mode", "workload");
-    set(&mut f.bench, "Prompt Samples", "4");
-    set(&mut f.bench, "Decode Steps", "16");
+    set(&mut f.bench_workload, "Prompt Samples", "4");
+    set(&mut f.bench_workload, "Decode Steps", "16");
     let Commands::BenchWorkload {
         prompt_samples,
         decode_steps,
         preset,
         ..
-    } = assert_parses(&f.bench.plan().unwrap())
+    } = assert_parses(&f.bench_workload.plan().unwrap())
     else {
         panic!("not a bench-workload command")
     };

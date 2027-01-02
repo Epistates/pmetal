@@ -169,7 +169,23 @@ impl App {
                     }
                 }
             }
-            ModalAction::SelectTab(tab) => self.switch_tab(tab),
+            ModalAction::SelectTheme(id) => {
+                self.theme_id = id;
+                if self.persist_theme {
+                    let _ = crate::tui::theme::save_theme_id(id);
+                }
+                self.notify(format!("Theme: {}", id.name()));
+            }
+            ModalAction::PaletteSelected(target) => self.execute_palette_target(target),
+            ModalAction::ApplyRecipe { tab, recipe_id } => {
+                if let Some(kind) = tab.job_kind()
+                    && let Some(recipe) = crate::tui::palette::find_recipe(kind, &recipe_id)
+                    && let Some(form) = self.forms.get_mut(tab)
+                {
+                    form.panel_mut().form.apply_recipe(&recipe);
+                    self.notify(format!("Applied preset: {}", recipe.name));
+                }
+            }
             ModalAction::HfDownload(model_id) => self.download_model(&model_id),
             ModalAction::TextSubmitted(text) => self.text_submitted(target, text),
         }
@@ -278,6 +294,32 @@ impl App {
                 } else {
                     self.inference.spec.system = Some(trimmed.to_string());
                     self.notify("System prompt updated");
+                }
+            }
+            Some(Pending::EditChatSetting(setting)) => {
+                use crate::tui::tabs::InferenceSetting as Setting;
+                let trimmed = text.trim();
+                match setting {
+                    Setting::StopTokens => {
+                        self.inference.spec.stop_token = trimmed
+                            .split(',')
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .collect();
+                        self.notify("Stop tokens updated");
+                    }
+                    Setting::IsqImatrix => {
+                        self.inference.spec.isq_imatrix =
+                            (!trimmed.is_empty()).then(|| trimmed.to_string());
+                        self.notify("ISQ imatrix updated");
+                    }
+                    Setting::LoopLayers => {
+                        self.inference.spec.loop_layers =
+                            (!trimmed.is_empty()).then(|| trimmed.to_string());
+                        self.notify("Loop layers updated");
+                    }
+                    _ => {}
                 }
             }
             Some(Pending::SetLearningRate(dir)) => {
@@ -400,5 +442,77 @@ fn is_primary_model_field(tab: Tab, field: &str) -> bool {
         | "Tokenizer Model" => true,
         "Base Model" => tab != Tab::Merge,
         _ => false,
+    }
+}
+
+impl App {
+    pub(crate) fn execute_palette_target(&mut self, target: crate::tui::palette::PaletteTarget) {
+        use crate::tui::palette::{GlobalAction, PaletteTarget};
+        match target {
+            PaletteTarget::Tab(tab) => self.switch_tab(tab),
+            PaletteTarget::Model { id, tab, field } => {
+                if let Some(model) = self.models.find(&id).cloned() {
+                    if tab == Tab::Inference {
+                        self.inference.load_model_settings(&model.path);
+                        self.inference.set_model_profile(Some(model.profile));
+                        self.inference.model_id = Some(id);
+                        self.switch_tab(Tab::Inference);
+                    } else {
+                        self.route_model_to_tab(tab, field, &model);
+                    }
+                }
+            }
+            PaletteTarget::Action(action) => match action {
+                GlobalAction::OpenThemePicker => {
+                    self.push_overlay(Modal::theme_picker(self.theme_id));
+                }
+                GlobalAction::RunDoctor => {
+                    self.switch_tab(Tab::Plugins);
+                    self.run_doctor_report();
+                }
+                GlobalAction::RefreshAll => {
+                    self.rescan_models();
+                    self.rescan_datasets();
+                    self.rescan_history();
+                    self.plugins.refresh();
+                    self.notify("Refreshing caches & jobs...");
+                }
+                GlobalAction::CancelActiveJob => self.interrupt(),
+            },
+            PaletteTarget::Recipe { tab, recipe_id } => {
+                self.switch_tab(tab);
+                if let Some(kind) = tab.job_kind()
+                    && let Some(recipe) = crate::tui::palette::find_recipe(kind, &recipe_id)
+                    && let Some(form) = self.forms.get_mut(tab)
+                {
+                    form.panel_mut().form.apply_recipe(&recipe);
+                    self.notify(format!("Applied preset: {}", recipe.name));
+                }
+            }
+        }
+    }
+
+    pub(crate) fn resolve_profile_for_value(&self, value: &str) -> Option<pmetal_core::ModelProfile> {
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Some(entry) = self.models.find(trimmed) {
+            return Some(entry.profile.clone());
+        }
+        let path = pmetal_core::paths::expand_home(trimmed);
+        if path.is_dir() {
+            let is_adapter = crate::tui::tabs::is_lora_adapter(&path);
+            let profile = pmetal_core::inspect_model_dir(&path, false, None, is_adapter, None);
+            if profile.category != pmetal_core::ModelCategory::Unknown {
+                return Some(profile);
+            }
+        }
+        let profile = pmetal_core::inspect_model_id(trimmed);
+        (profile.category != pmetal_core::ModelCategory::Unknown).then_some(profile)
+    }
+
+    pub(crate) fn is_primary_field(tab: Tab, field: &str) -> bool {
+        is_primary_model_field(tab, field)
     }
 }

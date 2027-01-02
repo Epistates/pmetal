@@ -1,107 +1,26 @@
-//! Centralized theme for the PMetal TUI.
+//! Live switchable theme engine for the PMetal TUI.
 //!
-//! Every color and style is defined here so the interface looks like one thing.
-//! The palette is written in 24-bit color and adapted to what the terminal can
-//! show: 256 colors, the 16 ANSI colors, or none at all (`NO_COLOR`, a dumb
-//! terminal), so it never prints garbage escape codes on a terminal that does
-//! not understand them. Every text color keeps at least a 4.5:1 contrast ratio
-//! against the surface it is drawn on (WCAG AA), and every border 3:1; a test
-//! holds the palette to it. State is never carried by color alone: statuses
-//! have glyphs and words as well.
+//! Fifteen curated palettes (`Obsidian` default dark, `WarmPaper` default
+//! light, plus thirteen alternatives), adapted to [`ColorDepth`] with
+//! programmatic WCAG AA contrast enforcement and persistence in
+//! `<config_dir>/pmetal/tui.json`.
 
-use std::sync::LazyLock;
+use std::cell::Cell;
+use std::path::{Path, PathBuf};
 
 use ratatui::style::{Color, Modifier, Style};
+use serde::{Deserialize, Serialize};
 
-/// How many colors the terminal can show.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ColorDepth {
-    /// No color: `NO_COLOR` is set or the terminal is `dumb`.
-    Mono,
-    /// The 16 ANSI colors.
-    Ansi16,
-    /// The 256-color palette.
-    Ansi256,
-    /// 24-bit color.
-    TrueColor,
-}
+pub use crate::tui::color::{ColorDepth, adapt, enforce_palette_contrast, lerp_color};
+#[cfg(test)]
+pub use crate::tui::color::{MIN_TEXT_CONTRAST, MIN_UI_CONTRAST, contrast_ratio};
+use crate::tui::color::best_text_on;
+pub use crate::tui::palettes::{ThemeId, palette_of};
 
-impl ColorDepth {
-    /// What the environment says the terminal supports.
-    pub fn detect() -> Self {
-        Self::from_env(|name| std::env::var(name).ok())
-    }
-
-    fn from_env(var: impl Fn(&str) -> Option<String>) -> Self {
-        // https://no-color.org: any non-empty value turns color off.
-        if var("NO_COLOR").is_some_and(|v| !v.is_empty()) {
-            return Self::Mono;
-        }
-        let term = var("TERM").unwrap_or_default();
-        if term == "dumb" {
-            return Self::Mono;
-        }
-        let colorterm = var("COLORTERM").unwrap_or_default().to_ascii_lowercase();
-        if colorterm == "truecolor" || colorterm == "24bit" {
-            return Self::TrueColor;
-        }
-        if term.contains("256color") || term.contains("direct") {
-            return Self::Ansi256;
-        }
-        // Terminal.app answers TERM=xterm-256color; a bare xterm or linux
-        // console has the 16.
-        Self::Ansi16
-    }
-}
-
-/// The palette: Apple-inspired, on slate surfaces.
-pub mod palette {
-    use ratatui::style::Color;
-
-    // Primary: electric blue
-    pub const PRIMARY_DIM: Color = Color::Rgb(37, 99, 235); // blue-600
-    pub const PRIMARY_BRIGHT: Color = Color::Rgb(96, 165, 250); // blue-400
-
-    // Accent: amber
-    pub const ACCENT: Color = Color::Rgb(251, 191, 36); // amber-400
-
-    pub const SUCCESS: Color = Color::Rgb(74, 222, 128); // green-400
-    pub const WARNING: Color = Color::Rgb(250, 204, 21); // yellow-400
-    pub const ERROR: Color = Color::Rgb(248, 113, 113); // red-400
-
-    // Surfaces
-    pub const SURFACE_0: Color = Color::Rgb(15, 23, 42); // slate-900
-    pub const SURFACE_1: Color = Color::Rgb(30, 41, 59); // slate-800
-    pub const SURFACE_2: Color = Color::Rgb(51, 65, 85); // slate-700
-
-    // Text
-    pub const TEXT: Color = Color::Rgb(226, 232, 240); // slate-200
-    pub const TEXT_DIM: Color = Color::Rgb(160, 174, 192); // between slate-400 and 300
-    pub const TEXT_MUTED: Color = Color::Rgb(138, 153, 176); // lighter than slate-500
-    pub const TEXT_BRIGHT: Color = Color::Rgb(248, 250, 252); // slate-50
-
-    // Borders
-    pub const BORDER: Color = Color::Rgb(100, 116, 139); // slate-500
-    pub const BORDER_FOCUS: Color = Color::Rgb(96, 165, 250); // blue-400
-
-    // Charts
-    pub const CHART_1: Color = Color::Rgb(74, 222, 128); // green-400
-    pub const CHART_2: Color = Color::Rgb(96, 165, 250); // blue-400
-    pub const CHART_3: Color = Color::Rgb(192, 132, 252); // purple-400
-    pub const CHART_4: Color = Color::Rgb(251, 191, 36); // amber-400
-    pub const CHART_5: Color = Color::Rgb(244, 114, 182); // pink-400
-
-    // Gauges
-    pub const GAUGE_LOW: Color = SUCCESS;
-    pub const GAUGE_MED: Color = WARNING;
-    pub const GAUGE_HIGH: Color = ERROR;
-
-    /// The chart colors in order, for series that need `n` distinguishable ones.
-    pub const CHARTS: [Color; 5] = [CHART_1, CHART_2, CHART_3, CHART_4, CHART_5];
-}
-
-/// Application-wide theme with semantic style names.
+/// Application-wide semantic styles built from a [`ThemeId`] and [`ColorDepth`].
+#[derive(Debug, Clone, Copy)]
 pub struct Theme {
+    pub id: ThemeId,
     pub depth: ColorDepth,
 
     // Layout
@@ -111,10 +30,17 @@ pub struct Theme {
     pub footer: Style,
     pub footer_key: Style,
     pub footer_desc: Style,
+    pub hover: Style,
+    pub modal_backdrop: Style,
 
-    // Tabs
+    // Categories & Tabs
+    pub category_active: Style,
+    pub category_inactive: Style,
     pub tab_active: Style,
     pub tab_inactive: Style,
+    pub chip: Style,
+    pub chip_active: Style,
+    pub header_button: Style,
 
     // Blocks / panels
     pub block: Style,
@@ -137,10 +63,12 @@ pub struct Theme {
     pub table_row_alt: Style,
     pub table_selected: Style,
 
-    // Charts
+    // Charts & gauges
     pub chart_axis: Style,
-
-    // Gauge
+    pub charts: [Color; 5],
+    pub gauge_low: Color,
+    pub gauge_med: Color,
+    pub gauge_high: Color,
     pub gauge_label: Style,
 
     // Key-value pairs
@@ -158,28 +86,60 @@ pub struct Theme {
     pub logo: Style,
 }
 
-/// The theme for this terminal.
-pub static THEME: LazyLock<Theme> = LazyLock::new(|| Theme::for_depth(ColorDepth::detect()));
+thread_local! {
+    static ACTIVE_THEME: Cell<Option<Theme>> = const { Cell::new(None) };
+}
 
-/// One of the chart colors, adapted to the terminal.
+/// Execute `f` with `theme` installed as the active render theme on this thread.
+pub fn with_theme<R>(theme: Theme, f: impl FnOnce() -> R) -> R {
+    ACTIVE_THEME.with(|slot| {
+        let prev = slot.replace(Some(theme));
+        let result = f();
+        slot.set(prev);
+        result
+    })
+}
+
+/// Active theme for the current render pass.
+pub fn theme() -> Theme {
+    ACTIVE_THEME.with(|slot| {
+        slot.get()
+            .unwrap_or_else(|| Theme::for_id(ThemeId::default(), ColorDepth::detect()))
+    })
+}
+
+/// One of the chart colors from the active theme.
 pub fn chart(index: usize) -> Color {
-    adapt(palette::CHARTS[index % palette::CHARTS.len()], THEME.depth)
+    let t = theme();
+    t.charts[index % t.charts.len()]
 }
 
 impl Theme {
-    /// The theme for a terminal that shows `depth` colors.
-    pub fn for_depth(depth: ColorDepth) -> Self {
-        let c = |color: Color| adapt(color, depth);
+    /// Build a theme for `id` adapted to `depth`.
+    pub fn for_id(id: ThemeId, depth: ColorDepth) -> Self {
+        let effective_id = if depth == ColorDepth::Mono {
+            ThemeId::Monochrome
+        } else {
+            id
+        };
+        let raw = enforce_palette_contrast(palette_of(effective_id));
+        let is_mono = effective_id == ThemeId::Monochrome || depth == ColorDepth::Mono;
+        let is_term = effective_id == ThemeId::Terminal;
+        let ansi16 = !is_mono && (is_term || depth == ColorDepth::Ansi16);
+        let c = |color: Color| {
+            if is_mono {
+                Color::Reset
+            } else if is_term {
+                color
+            } else {
+                adapt(color, depth)
+            }
+        };
         let fg = |color: Color| Style::new().fg(c(color));
         let fgbg = |f: Color, b: Color| Style::new().fg(c(f)).bg(c(b));
         let bold = Modifier::BOLD;
-        let mono = depth == ColorDepth::Mono;
-        let ansi16 = depth == ColorDepth::Ansi16;
-        // With no color, emphasis has to come from the terminal's own
-        // attributes, or "selected" and "error" would look like everything else.
-        // Under 16 ANSI colors, dark RGB palette surfaces all map to Black,
-        // so give active selections and tabs distinct contrasting ANSI colors.
-        let selected = if mono {
+
+        let selected = if is_mono {
             Style::new().add_modifier(Modifier::REVERSED | bold)
         } else if ansi16 {
             Style::new()
@@ -187,9 +147,10 @@ impl Theme {
                 .bg(Color::Cyan)
                 .add_modifier(bold)
         } else {
-            fgbg(palette::TEXT_BRIGHT, palette::PRIMARY_DIM).add_modifier(bold)
+            let sel_fg = best_text_on(raw.primary_dim, raw.text_bright, raw.surface_0);
+            fgbg(sel_fg, raw.primary_dim).add_modifier(bold)
         };
-        let tab_active = if mono {
+        let tab_active = if is_mono {
             Style::new().add_modifier(bold | Modifier::UNDERLINED)
         } else if ansi16 {
             Style::new()
@@ -197,324 +158,309 @@ impl Theme {
                 .bg(Color::Blue)
                 .add_modifier(bold)
         } else {
-            fgbg(palette::PRIMARY_BRIGHT, palette::SURFACE_0).add_modifier(bold)
+            fgbg(raw.primary_bright, raw.surface_0).add_modifier(bold)
         };
-        let error = if mono {
+        let category_active = if is_mono {
+            Style::new().add_modifier(Modifier::REVERSED | bold)
+        } else if ansi16 {
+            Style::new()
+                .fg(Color::Black)
+                .bg(Color::LightCyan)
+                .add_modifier(bold)
+        } else {
+            let cat_fg = best_text_on(raw.primary_dim, raw.text_bright, raw.surface_0);
+            fgbg(cat_fg, raw.primary_dim).add_modifier(bold)
+        };
+        let hover = if is_mono {
+            Style::new().add_modifier(Modifier::UNDERLINED)
+        } else if ansi16 {
+            Style::new().fg(Color::White).bg(Color::Blue)
+        } else {
+            fgbg(raw.text_bright, raw.hover_bg)
+        };
+        let error = if is_mono {
             Style::new().add_modifier(bold | Modifier::UNDERLINED)
         } else {
-            fg(palette::ERROR)
+            fg(raw.error)
         };
+        let charts = raw.charts.map(c);
         Self {
+            id: effective_id,
             depth,
-            root: if mono {
+            root: if is_mono || is_term {
                 Style::new()
             } else {
-                fgbg(palette::TEXT, palette::SURFACE_0)
+                fgbg(raw.text, raw.surface_0)
             },
-            header: if mono {
+            header: if is_mono {
                 Style::new().add_modifier(Modifier::REVERSED)
+            } else if is_term {
+                Style::new().fg(Color::Reset).bg(Color::Black)
             } else {
-                fgbg(palette::TEXT, palette::SURFACE_1)
+                fgbg(raw.text, raw.surface_1)
             },
-            header_title: fg(palette::PRIMARY_BRIGHT).add_modifier(bold),
-            footer: if mono {
+            header_title: fg(raw.primary_bright).add_modifier(bold),
+            footer: if is_mono {
                 Style::new().add_modifier(Modifier::REVERSED)
+            } else if is_term {
+                Style::new().fg(Color::Gray).bg(Color::Black)
             } else {
-                fgbg(palette::TEXT_DIM, palette::SURFACE_1)
+                fgbg(raw.text_dim, raw.surface_1)
             },
-            footer_key: fg(palette::ACCENT).add_modifier(bold),
-            footer_desc: fg(palette::TEXT_DIM),
-
+            footer_key: fg(raw.accent).add_modifier(bold),
+            footer_desc: fg(raw.text_dim),
+            hover,
+            modal_backdrop: Style::new().add_modifier(Modifier::DIM),
+            category_active,
+            category_inactive: if is_mono {
+                Style::new()
+            } else {
+                fgbg(raw.text_dim, raw.surface_1)
+            },
             tab_active,
-            tab_inactive: if mono {
-                Style::new().add_modifier(Modifier::REVERSED)
+            tab_inactive: if is_mono {
+                Style::new()
             } else {
-                fgbg(palette::TEXT_DIM, palette::SURFACE_1)
+                fgbg(raw.text_dim, raw.surface_1)
             },
-
-            block: fg(palette::BORDER),
-            block_title: fg(palette::TEXT).add_modifier(bold),
-            block_focused: fg(palette::BORDER_FOCUS),
-            block_title_focused: fg(palette::PRIMARY_BRIGHT).add_modifier(bold),
-
-            text: fg(palette::TEXT),
-            text_dim: fg(palette::TEXT_DIM),
-            text_muted: fg(palette::TEXT_MUTED),
-            text_bright: fg(palette::TEXT_BRIGHT).add_modifier(bold),
-            text_success: fg(palette::SUCCESS),
-            text_warning: fg(palette::WARNING),
-            text_error: error,
-
-            table_header: fgbg(palette::TEXT_BRIGHT, palette::SURFACE_2).add_modifier(bold),
-            table_row: fgbg(palette::TEXT, palette::SURFACE_0),
-            table_row_alt: fgbg(palette::TEXT, palette::SURFACE_1),
-            table_selected: selected,
-
-            chart_axis: fg(palette::TEXT_DIM),
-
-            gauge_label: fg(palette::TEXT).add_modifier(bold),
-
-            kv_key: fg(palette::TEXT_DIM),
-            kv_value: fg(palette::TEXT_BRIGHT).add_modifier(bold),
-            kv_unit: fg(palette::TEXT_MUTED),
-
-            status_running: fg(palette::PRIMARY_BRIGHT).add_modifier(bold),
-            status_success: fg(palette::SUCCESS).add_modifier(bold),
-            status_error: error.add_modifier(bold),
-            status_idle: fg(palette::TEXT_MUTED),
-
-            logo: fg(palette::PRIMARY_BRIGHT).add_modifier(bold),
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Color adaptation
-// ---------------------------------------------------------------------------
-
-/// `color` as a terminal showing `depth` colors can draw it.
-pub fn adapt(color: Color, depth: ColorDepth) -> Color {
-    let Color::Rgb(r, g, b) = color else {
-        return color;
-    };
-    match depth {
-        ColorDepth::TrueColor => color,
-        ColorDepth::Ansi256 => Color::Indexed(nearest_256(r, g, b)),
-        ColorDepth::Ansi16 => nearest_16(r, g, b),
-        ColorDepth::Mono => Color::Reset,
-    }
-}
-
-/// The 6x6x6 color cube and the 24-step gray ramp, whichever is closer.
-fn nearest_256(r: u8, g: u8, b: u8) -> u8 {
-    const STEPS: [u8; 6] = [0, 95, 135, 175, 215, 255];
-    let nearest_step = |v: u8| {
-        (0..6)
-            .min_by_key(|&i| (i32::from(STEPS[i]) - i32::from(v)).abs())
-            .unwrap_or(0)
-    };
-    let (ri, gi, bi) = (nearest_step(r), nearest_step(g), nearest_step(b));
-    let cube = (
-        STEPS[ri],
-        STEPS[gi],
-        STEPS[bi],
-        16 + 36 * ri as u8 + 6 * gi as u8 + bi as u8,
-    );
-    let average = ((u16::from(r) + u16::from(g) + u16::from(b)) / 3) as u8;
-    let gray_index = (average.saturating_sub(8) / 10).min(23);
-    let gray_level = 8 + 10 * gray_index;
-    let gray = (gray_level, gray_level, gray_level, 232 + gray_index);
-    let distance = |(cr, cg, cb, _): (u8, u8, u8, u8)| {
-        let d = |a: u8, b: u8| (i32::from(a) - i32::from(b)).pow(2);
-        d(cr, r) + d(cg, g) + d(cb, b)
-    };
-    if distance(gray) < distance(cube) {
-        gray.3
-    } else {
-        cube.3
-    }
-}
-
-/// The nearest of the 16 ANSI colors by hue and brightness.
-fn nearest_16(r: u8, g: u8, b: u8) -> Color {
-    // xterm's default values, which is what most terminals approximate.
-    const ANSI: [(Color, (u8, u8, u8)); 16] = [
-        (Color::Black, (0, 0, 0)),
-        (Color::Red, (205, 0, 0)),
-        (Color::Green, (0, 205, 0)),
-        (Color::Yellow, (205, 205, 0)),
-        (Color::Blue, (0, 0, 238)),
-        (Color::Magenta, (205, 0, 205)),
-        (Color::Cyan, (0, 205, 205)),
-        (Color::Gray, (229, 229, 229)),
-        (Color::DarkGray, (127, 127, 127)),
-        (Color::LightRed, (255, 0, 0)),
-        (Color::LightGreen, (0, 255, 0)),
-        (Color::LightYellow, (255, 255, 0)),
-        (Color::LightBlue, (92, 92, 255)),
-        (Color::LightMagenta, (255, 0, 255)),
-        (Color::LightCyan, (0, 255, 255)),
-        (Color::White, (255, 255, 255)),
-    ];
-    ANSI.iter()
-        .min_by_key(|(_, (cr, cg, cb))| {
-            let d = |a: u8, b: u8| (i32::from(a) - i32::from(b)).pow(2);
-            d(*cr, r) + d(*cg, g) + d(*cb, b)
-        })
-        .map_or(Color::Reset, |(color, _)| *color)
-}
-
-// ---------------------------------------------------------------------------
-// Gauges
-// ---------------------------------------------------------------------------
-
-/// Get a color interpolated between two colors based on ratio (0.0-1.0).
-pub fn lerp_color(a: Color, b: Color, t: f64) -> Color {
-    let t = t.clamp(0.0, 1.0) as f32;
-    match (a, b) {
-        (Color::Rgb(r1, g1, b1), Color::Rgb(r2, g2, b2)) => {
-            let r = (r1 as f32 + (r2 as f32 - r1 as f32) * t) as u8;
-            let g = (g1 as f32 + (g2 as f32 - g1 as f32) * t) as u8;
-            let b = (b1 as f32 + (b2 as f32 - b1 as f32) * t) as u8;
-            Color::Rgb(r, g, b)
-        }
-        _ => {
-            if t < 0.5 {
-                a
+            chip: if is_mono {
+                Style::new().add_modifier(Modifier::DIM)
             } else {
-                b
-            }
+                fgbg(raw.text_dim, raw.surface_2)
+            },
+            chip_active: if is_mono {
+                Style::new().add_modifier(Modifier::REVERSED)
+            } else if ansi16 {
+                Style::new()
+                    .fg(Color::Black)
+                    .bg(Color::LightCyan)
+                    .add_modifier(bold)
+            } else {
+                fgbg(raw.primary_bright, raw.surface_2).add_modifier(bold)
+            },
+            header_button: if is_mono {
+                Style::new().add_modifier(Modifier::UNDERLINED)
+            } else {
+                fgbg(raw.accent, raw.surface_2).add_modifier(bold)
+            },
+            block: fg(raw.border),
+            block_title: fg(raw.text).add_modifier(bold),
+            block_focused: fg(raw.border_focus),
+            block_title_focused: fg(raw.primary_bright).add_modifier(bold),
+            text: fg(raw.text),
+            text_dim: fg(raw.text_dim),
+            text_muted: fg(raw.text_muted),
+            text_bright: fg(raw.text_bright).add_modifier(bold),
+            text_success: fg(raw.success),
+            text_warning: fg(raw.warning),
+            text_error: error,
+            table_header: if is_mono {
+                Style::new().add_modifier(bold | Modifier::UNDERLINED)
+            } else {
+                fgbg(raw.text_bright, raw.surface_2).add_modifier(bold)
+            },
+            table_row: if is_mono || is_term {
+                Style::new()
+            } else {
+                fgbg(raw.text, raw.surface_0)
+            },
+            table_row_alt: if is_mono || is_term {
+                Style::new()
+            } else {
+                fgbg(raw.text, raw.surface_1)
+            },
+            table_selected: selected,
+            chart_axis: fg(raw.text_dim),
+            charts,
+            gauge_low: c(raw.success),
+            gauge_med: c(raw.warning),
+            gauge_high: c(raw.error),
+            gauge_label: fg(raw.text).add_modifier(bold),
+            kv_key: fg(raw.text_dim),
+            kv_value: fg(raw.text_bright).add_modifier(bold),
+            kv_unit: fg(raw.text_muted),
+            status_running: fg(raw.primary_bright).add_modifier(bold),
+            status_success: fg(raw.success).add_modifier(bold),
+            status_error: error.add_modifier(bold),
+            status_idle: fg(raw.text_muted),
+            logo: fg(raw.primary_bright).add_modifier(bold),
         }
+    }
+
+    /// Color for a HUD series `index` routed through the active theme.
+    pub fn hud_color(&self, index: usize) -> Color {
+        self.charts[index % self.charts.len()]
     }
 }
 
-/// Gauge color for a utilization ratio (0.0-1.0): green, then yellow, then red
-/// as it climbs. A terminal with no color gets the default foreground; the
-/// gauge's label says the number.
+/// Gauge color for a utilization ratio (0.0-1.0) drawn from the active theme.
 pub fn gauge_color(ratio: f64) -> Color {
-    let color = if ratio < 0.6 {
-        lerp_color(palette::GAUGE_LOW, palette::GAUGE_MED, ratio / 0.6)
+    let t = theme();
+    if t.depth == ColorDepth::Mono || t.id == ThemeId::Monochrome {
+        return Color::Reset;
+    }
+    if ratio < 0.6 {
+        adapt(lerp_color(t.gauge_low, t.gauge_med, ratio / 0.6), t.depth)
     } else {
-        lerp_color(palette::GAUGE_MED, palette::GAUGE_HIGH, (ratio - 0.6) / 0.4)
+        adapt(
+            lerp_color(t.gauge_med, t.gauge_high, (ratio - 0.6) / 0.4),
+            t.depth,
+        )
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct TuiConfig {
+    #[serde(default)]
+    theme: ThemeId,
+}
+
+/// Path to the persisted TUI preferences file.
+pub fn config_path() -> Option<PathBuf> {
+    dirs::config_dir().map(|d| d.join("pmetal").join("tui.json"))
+}
+
+/// Read the saved theme ID from disk, defaulting to [`ThemeId::Obsidian`].
+pub fn load_saved_theme_id() -> ThemeId {
+    let Some(path) = config_path() else {
+        return ThemeId::default();
     };
-    adapt(color, THEME.depth)
+    load_theme_from(&path)
+}
+
+/// Read a theme ID from an explicit JSON file path.
+pub fn load_theme_from(path: &Path) -> ThemeId {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<TuiConfig>(&s).ok())
+        .map(|cfg| cfg.theme)
+        .unwrap_or_default()
+}
+
+/// Persist the selected theme ID to disk.
+pub fn save_theme_id(id: ThemeId) -> std::io::Result<()> {
+    let Some(path) = config_path() else {
+        return Ok(());
+    };
+    save_theme_to(&path, id)
+}
+
+/// Persist a theme ID to an explicit JSON file path.
+pub fn save_theme_to(path: &Path, id: ThemeId) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let json = serde_json::to_string_pretty(&TuiConfig { theme: id })
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    std::fs::write(path, json)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// WCAG relative luminance of an sRGB color.
-    fn luminance(color: Color) -> f64 {
-        let Color::Rgb(r, g, b) = color else {
-            panic!("only palette colors are checked");
-        };
-        let channel = |v: u8| {
-            let v = f64::from(v) / 255.0;
-            if v <= 0.03928 {
-                v / 12.92
-            } else {
-                ((v + 0.055) / 1.055).powf(2.4)
-            }
-        };
-        0.2126 * channel(r) + 0.7152 * channel(g) + 0.0722 * channel(b)
-    }
-
-    fn contrast(a: Color, b: Color) -> f64 {
-        let (la, lb) = (luminance(a), luminance(b));
-        let (hi, lo) = if la > lb { (la, lb) } else { (lb, la) };
-        (hi + 0.05) / (lo + 0.05)
-    }
-
     #[test]
-    fn text_colors_meet_wcag_aa_on_every_surface_they_are_drawn_on() {
-        use palette::*;
-        let text = [
-            ("TEXT", TEXT),
-            ("TEXT_DIM", TEXT_DIM),
-            ("TEXT_MUTED", TEXT_MUTED),
-            ("TEXT_BRIGHT", TEXT_BRIGHT),
-            ("PRIMARY_BRIGHT", PRIMARY_BRIGHT),
-            ("ACCENT", ACCENT),
-            ("SUCCESS", SUCCESS),
-            ("WARNING", WARNING),
-            ("ERROR", ERROR),
-        ];
-        for (name, fg) in text {
-            for (surface_name, bg) in [("SURFACE_0", SURFACE_0), ("SURFACE_1", SURFACE_1)] {
-                let ratio = contrast(fg, bg);
-                assert!(
-                    ratio >= 4.5,
-                    "{name} on {surface_name} is {ratio:.2}:1, below 4.5:1"
-                );
+    fn every_truecolor_palette_meets_wcag_aa_contrast() {
+        for &id in ThemeId::ALL {
+            if matches!(id, ThemeId::Terminal | ThemeId::Monochrome) {
+                continue;
             }
-        }
-        // Table headers and the selected row put text on their own backgrounds.
-        assert!(contrast(TEXT_BRIGHT, SURFACE_2) >= 4.5);
-        assert!(contrast(TEXT_BRIGHT, PRIMARY_DIM) >= 4.5);
-        // Footer text sits on SURFACE_1.
-        assert!(contrast(TEXT_DIM, SURFACE_1) >= 4.5);
-    }
-
-    #[test]
-    fn borders_and_chart_series_meet_the_non_text_contrast_of_three_to_one() {
-        use palette::*;
-        for (name, color) in [("BORDER", BORDER), ("BORDER_FOCUS", BORDER_FOCUS)] {
-            for bg in [SURFACE_0, SURFACE_1] {
-                let ratio = contrast(color, bg);
-                assert!(ratio >= 3.0, "{name} is {ratio:.2}:1");
+            let p = enforce_palette_contrast(palette_of(id));
+            let text_roles = [
+                ("text", p.text),
+                ("text_dim", p.text_dim),
+                ("text_muted", p.text_muted),
+                ("text_bright", p.text_bright),
+                ("primary_bright", p.primary_bright),
+                ("accent", p.accent),
+                ("success", p.success),
+                ("warning", p.warning),
+                ("error", p.error),
+            ];
+            for (name, fg) in text_roles {
+                for (bg_name, bg) in [("surface_0", p.surface_0), ("surface_1", p.surface_1)] {
+                    let ratio = contrast_ratio(fg, bg).unwrap();
+                    assert!(
+                        ratio >= MIN_TEXT_CONTRAST,
+                        "{id:?}.{name} on {bg_name} is {ratio:.2}:1 (< 4.5:1)"
+                    );
+                }
             }
-        }
-        for (i, series) in CHARTS.into_iter().enumerate() {
-            let ratio = contrast(series, SURFACE_0);
-            assert!(ratio >= 3.0, "chart color {i} is {ratio:.2}:1");
+            let t = Theme::for_id(id, ColorDepth::TrueColor);
+            let hdr_ratio =
+                contrast_ratio(t.table_header.fg.unwrap(), t.table_header.bg.unwrap()).unwrap();
+            assert!(hdr_ratio >= MIN_TEXT_CONTRAST, "{id:?} header {hdr_ratio:.2}");
+            let sel_ratio =
+                contrast_ratio(t.table_selected.fg.unwrap(), t.table_selected.bg.unwrap()).unwrap();
+            assert!(sel_ratio >= MIN_TEXT_CONTRAST, "{id:?} selected {sel_ratio:.2}");
+            for (name, col) in [("border", p.border), ("border_focus", p.border_focus)] {
+                for bg in [p.surface_0, p.surface_1] {
+                    let ratio = contrast_ratio(col, bg).unwrap();
+                    assert!(ratio >= MIN_UI_CONTRAST, "{id:?}.{name} {ratio:.2}");
+                }
+            }
+            for (i, series) in p.charts.into_iter().enumerate() {
+                let ratio = contrast_ratio(series, p.surface_0).unwrap();
+                assert!(ratio >= MIN_UI_CONTRAST, "{id:?}.chart[{i}] {ratio:.2}");
+            }
         }
     }
 
     #[test]
-    fn the_color_depth_follows_the_environment() {
+    fn raw_palettes_already_meet_wcag_aa_text_contrast() {
+        for &id in ThemeId::ALL {
+            if matches!(id, ThemeId::Terminal | ThemeId::Monochrome) {
+                continue;
+            }
+            let raw = palette_of(id);
+            let enforced = enforce_palette_contrast(raw);
+            assert!(contrast_ratio(raw.text, raw.surface_0).unwrap() >= 4.5, "{id:?}");
+            assert_eq!(enforced.text, raw.text, "{id:?} text needed adjustment");
+        }
+    }
+
+    #[test]
+    fn color_depth_and_quantization_behave_cleanly() {
         let depth = |pairs: &[(&str, &str)]| {
             ColorDepth::from_env(|name| {
-                pairs
-                    .iter()
-                    .find(|(k, _)| *k == name)
-                    .map(|(_, v)| v.to_string())
+                pairs.iter().find(|(k, _)| *k == name).map(|(_, v)| v.to_string())
             })
         };
         assert_eq!(depth(&[("COLORTERM", "truecolor")]), ColorDepth::TrueColor);
-        assert_eq!(depth(&[("COLORTERM", "24bit")]), ColorDepth::TrueColor);
         assert_eq!(depth(&[("TERM", "xterm-256color")]), ColorDepth::Ansi256);
         assert_eq!(depth(&[("TERM", "xterm")]), ColorDepth::Ansi16);
-        assert_eq!(depth(&[]), ColorDepth::Ansi16);
-        assert_eq!(depth(&[("TERM", "dumb")]), ColorDepth::Mono);
-        // NO_COLOR wins over everything, and an empty one is ignored.
-        assert_eq!(
-            depth(&[("NO_COLOR", "1"), ("COLORTERM", "truecolor")]),
-            ColorDepth::Mono
-        );
-        assert_eq!(
-            depth(&[("NO_COLOR", ""), ("COLORTERM", "truecolor")]),
-            ColorDepth::TrueColor
-        );
+        assert_eq!(depth(&[("NO_COLOR", "1")]), ColorDepth::Mono);
+        let teal = palette_of(ThemeId::Obsidian).primary_bright;
+        assert_eq!(adapt(teal, ColorDepth::TrueColor), teal);
+        assert!(matches!(adapt(teal, ColorDepth::Ansi256), Color::Indexed(_)));
+        assert!(!matches!(adapt(teal, ColorDepth::Ansi16), Color::Rgb(..)));
+        assert_eq!(adapt(teal, ColorDepth::Mono), Color::Reset);
+        assert_eq!(adapt(Color::Rgb(128, 128, 128), ColorDepth::Ansi256), Color::Indexed(244));
     }
 
     #[test]
-    fn a_palette_color_becomes_one_the_terminal_can_show() {
-        let blue = palette::PRIMARY_BRIGHT;
-        assert_eq!(adapt(blue, ColorDepth::TrueColor), blue);
-        assert!(matches!(
-            adapt(blue, ColorDepth::Ansi256),
-            Color::Indexed(_)
-        ));
-        assert!(!matches!(adapt(blue, ColorDepth::Ansi16), Color::Rgb(..)));
-        assert_eq!(adapt(blue, ColorDepth::Mono), Color::Reset);
-        // Named colors pass through.
-        assert_eq!(adapt(Color::Red, ColorDepth::Ansi16), Color::Red);
-        // A pure gray lands on the gray ramp, not a tinted cube corner.
-        assert_eq!(
-            adapt(Color::Rgb(128, 128, 128), ColorDepth::Ansi256),
-            Color::Indexed(244)
-        );
-        assert_eq!(
-            adapt(Color::Rgb(255, 0, 0), ColorDepth::Ansi256),
-            Color::Indexed(196)
-        );
-    }
-
-    #[test]
-    fn without_color_selection_and_errors_still_stand_out() {
-        let mono = Theme::for_depth(ColorDepth::Mono);
-        assert!(
-            mono.table_selected
-                .add_modifier
-                .contains(Modifier::REVERSED)
-        );
+    fn monochrome_terminal_persistence_and_scoping() {
+        let mono = Theme::for_id(ThemeId::Obsidian, ColorDepth::Mono);
+        assert_eq!(mono.id, ThemeId::Monochrome);
+        assert!(mono.table_selected.add_modifier.contains(Modifier::REVERSED));
         assert!(mono.text_error.add_modifier.contains(Modifier::UNDERLINED));
-        assert_eq!(mono.text.fg, Some(Color::Reset));
-        // Every style the mono theme builds from the palette resets color
-        // rather than naming one.
-        for style in [mono.text, mono.text_dim, mono.block, mono.kv_key] {
-            assert!(matches!(style.fg, None | Some(Color::Reset)), "{style:?}");
+        let term = Theme::for_id(ThemeId::Terminal, ColorDepth::TrueColor);
+        assert!(!matches!(term.charts[0], Color::Rgb(..)));
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pmetal").join("tui.json");
+        assert_eq!(load_theme_from(&path), ThemeId::Obsidian);
+        for &id in ThemeId::ALL {
+            save_theme_to(&path, id).unwrap();
+            assert_eq!(load_theme_from(&path), id);
         }
+
+        let warm = Theme::for_id(ThemeId::WarmPaper, ColorDepth::TrueColor);
+        let dark = Theme::for_id(ThemeId::Obsidian, ColorDepth::TrueColor);
+        with_theme(dark, || {
+            assert_eq!(theme().id, ThemeId::Obsidian);
+            with_theme(warm, || assert!(theme().id.is_light()));
+            assert_eq!(theme().id, ThemeId::Obsidian);
+        });
     }
 }

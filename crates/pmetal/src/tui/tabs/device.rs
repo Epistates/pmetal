@@ -11,7 +11,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Gauge, Paragraph, Widget, Wrap};
 
 use crate::tui::tabs::render_panel;
-use crate::tui::theme::{THEME, gauge_color};
+use crate::tui::theme::{theme, gauge_color};
 use crate::tui::widgets::KeyValueList;
 use crate::tui::widgets::key_value::KvPair;
 
@@ -247,7 +247,7 @@ impl DeviceTab {
 
         let Some(dev) = &self.device else {
             Paragraph::new("No Metal device found")
-                .style(THEME.text_error)
+                .style(theme().text_error)
                 .render(inner, buf);
             return;
         };
@@ -318,13 +318,13 @@ impl DeviceTab {
             }
             // Spelled out as well as colored.
             Line::from(vec![
-                Span::styled(format!("{name:>18}: "), THEME.kv_key),
+                Span::styled(format!("{name:>18}: "), theme().kv_key),
                 Span::styled(
                     if *enabled { "yes" } else { "no" },
                     if *enabled {
-                        THEME.text_success
+                        theme().text_success
                     } else {
-                        THEME.text_muted
+                        theme().text_muted
                     },
                 ),
             ])
@@ -334,8 +334,8 @@ impl DeviceTab {
         let y = inner.y + features.len() as u16 + 1;
         if y < inner.bottom() {
             Line::from(vec![
-                Span::styled("Batch Multiplier: ", THEME.kv_key),
-                Span::styled(format!("{}x", dev.batch_size_multiplier), THEME.kv_value),
+                Span::styled("Batch Multiplier: ", theme().kv_key),
+                Span::styled(format!("{}x", dev.batch_size_multiplier), theme().kv_value),
             ])
             .render(Rect::new(inner.x, y, inner.width, 1), buf);
         }
@@ -361,7 +361,7 @@ impl DeviceTab {
             .block(
                 Block::default()
                     .title("In use")
-                    .title_style(THEME.gauge_label),
+                    .title_style(theme().gauge_label),
             )
             .gauge_style(gauge_color(ratio))
             .ratio(ratio)
@@ -410,21 +410,21 @@ impl DeviceTab {
 
         let lines = vec![
             Line::from(vec![
-                Span::styled("Attention, GEMM, RoPE, MLP, LoRA: ", THEME.kv_key),
-                Span::styled("tensor runtime", THEME.kv_value),
+                Span::styled("Attention, GEMM, RoPE, MLP, LoRA: ", theme().kv_key),
+                Span::styled("tensor runtime", theme().kv_value),
             ]),
             Line::from(vec![
-                Span::styled("Cluster Transport: ", THEME.kv_key),
-                Span::styled(dev.rdma_summary.clone(), THEME.kv_value),
+                Span::styled("Cluster Transport: ", theme().kv_key),
+                Span::styled(dev.rdma_summary.clone(), theme().kv_value),
             ]),
             Line::from(""),
             Line::from(Span::styled(
                 "Cluster CLI: `pmetal cluster rdma` · `pmetal cluster preview`",
-                THEME.text_dim,
+                theme().text_dim,
             )),
             Line::from(Span::styled(
                 "Tuning is tier-based. See docs/hardware/kernel-tuning.md",
-                THEME.text_muted,
+                theme().text_muted,
             )),
         ];
 

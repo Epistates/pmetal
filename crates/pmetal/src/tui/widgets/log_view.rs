@@ -7,7 +7,8 @@ use ratatui::widgets::{Block, Borders, Paragraph, Widget};
 
 use super::log_wrap::LogBuffer;
 pub use super::log_wrap::LogEntry;
-use crate::tui::theme::THEME;
+use crate::tui::mouse::{HitTarget, PaneId, publish};
+use crate::tui::theme::theme;
 
 /// Lines kept when no other cap is given.
 pub const DEFAULT_CAP: usize = 5_000;
@@ -81,8 +82,14 @@ impl LogView {
         self.buf.is_following()
     }
 
-    /// Draw the log in a bordered panel titled `title`.
+    /// Draw the log in a bordered panel titled `title`, publishing `FormLog` hit target.
     pub fn render(&mut self, area: Rect, buf: &mut Buffer, title: &str) {
+        self.render_in_pane(area, buf, title, PaneId::FormLog);
+    }
+
+    /// Draw the log in a bordered panel titled `title`, publishing `pane`.
+    pub fn render_in_pane(&mut self, area: Rect, buf: &mut Buffer, title: &str, pane: PaneId) {
+        let t = theme();
         let title = if self.buf.is_scrolled_back() {
             format!(" {title} (scrolled back; End: latest) ")
         } else if self.buf.dropped() > 0 {
@@ -92,11 +99,12 @@ impl LogView {
         };
         let block = Block::default()
             .title(title)
-            .title_style(THEME.block_title)
+            .title_style(t.block_title)
             .borders(Borders::ALL)
-            .border_style(THEME.block);
+            .border_style(t.block);
         let inner = block.inner(area);
         block.render(area, buf);
+        publish(area, HitTarget::Pane(pane));
         if inner.width < 3 || inner.height == 0 {
             return;
         }
@@ -106,7 +114,7 @@ impl LogView {
         let lines: Vec<Line<'_>> = rows
             .into_iter()
             .map(|(text, stderr)| {
-                let style = if stderr { THEME.text_dim } else { THEME.text };
+                let style = if stderr { t.text_dim } else { t.text };
                 Line::from(Span::styled(format!(" {text}"), style))
             })
             .collect();

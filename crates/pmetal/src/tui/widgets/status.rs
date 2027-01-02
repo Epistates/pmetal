@@ -3,7 +3,7 @@
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 
-use crate::tui::theme::THEME;
+use crate::tui::theme::theme;
 
 /// Visual tone for a status line. The badge renderer maps each tone to a
 /// distinct glyph and style, so every tab reports status the same way and a
@@ -28,10 +28,10 @@ impl StatusTone {
 
     pub fn style(self) -> Style {
         match self {
-            Self::Idle => THEME.status_idle,
-            Self::Running => THEME.status_running,
-            Self::Completed => THEME.status_success,
-            Self::Failed => THEME.status_error,
+            Self::Idle => theme().status_idle,
+            Self::Running => theme().status_running,
+            Self::Completed => theme().status_success,
+            Self::Failed => theme().status_error,
         }
     }
 }
@@ -50,8 +50,8 @@ pub fn status_line(tone: StatusTone, label: &str, detail: Option<&str>) -> Line<
         Span::styled(label.to_string(), style),
     ];
     if let Some(detail) = detail {
-        spans.push(Span::styled(" — ", THEME.text_muted));
-        spans.push(Span::styled(detail.to_string(), THEME.text_muted));
+        spans.push(Span::styled(" — ", theme().text_muted));
+        spans.push(Span::styled(detail.to_string(), theme().text_muted));
     }
     Line::from(spans)
 }

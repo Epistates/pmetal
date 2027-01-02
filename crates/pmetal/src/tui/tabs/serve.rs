@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use pmetal_core::jobs::ServeSpec;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph, Widget};
 
@@ -23,7 +23,7 @@ use crate::tui::jobs::LaunchPlan;
 use crate::tui::tabs::dashboard::Telemetry;
 use crate::tui::tabs::panel::{FormTab, JobPanel, RunState};
 use crate::tui::tabs::status_panel::render_standard;
-use crate::tui::theme::THEME;
+use crate::tui::theme::theme;
 use crate::tui::widgets::{FormIssue, format_duration};
 
 /// Log lines the server emits once its listener is bound (`run_server` and
@@ -429,20 +429,21 @@ impl ServeTab {
         let ram_max = (sample.working_set_bytes as f64 / 1_073_741_824.0).max(1.0);
         let ram_chart = render_braille_chart(&ram_vals, chart_w, 2, ram_max);
         let spark = render_sparkline(&ttft_vals, chart_w.min(24));
-        let cyan = Style::default().fg(Color::Rgb(86, 211, 255));
-        let green = Style::default().fg(Color::Rgb(92, 232, 148));
-        let amber = Style::default().fg(Color::Rgb(255, 196, 86));
-        let magenta = Style::default().fg(Color::Rgb(212, 134, 255));
+        let t = theme();
+        let cyan = Style::default().fg(t.hud_color(0));
+        let green = Style::default().fg(t.hud_color(1));
+        let amber = Style::default().fg(t.hud_color(3));
+        let magenta = Style::default().fg(t.hud_color(2));
 
         let mut left_lines = vec![Line::from(vec![
             Span::styled("TOK/S ", cyan.add_modifier(Modifier::BOLD)),
-            Span::styled(format!("{:.1}", sample.tok_s), THEME.kv_value),
+            Span::styled(format!("{:.1}", sample.tok_s), t.kv_value),
             Span::styled(
                 format!(
                     "  TTFT p50/p95/p99 {:.0}/{:.0}/{:.0}ms ",
                     sample.ttft_p50_ms, sample.ttft_p95_ms, sample.ttft_p99_ms
                 ),
-                THEME.text_dim,
+                t.text_dim,
             ),
         ])];
         for row in tok_chart {
@@ -456,7 +457,7 @@ impl ServeTab {
                     sample.phys_footprint_bytes as f64 / 1_073_741_824.0,
                     spark
                 ),
-                THEME.kv_value,
+                theme().kv_value,
             ),
         ]));
         for row in ram_chart {
@@ -492,7 +493,7 @@ impl ServeTab {
                         sample.expert_hit_rate * 100.0,
                         sample.expert_resident_count
                     ),
-                    THEME.text_dim,
+                    theme().text_dim,
                 ),
             ]),
             Line::from(vec![
@@ -507,7 +508,7 @@ impl ServeTab {
                         sample.prefix_ssd_hits,
                         sample.prefix_ssd_bytes / (1024 * 1024)
                     ),
-                    THEME.text_dim,
+                    theme().text_dim,
                 ),
             ]),
             Line::from(vec![
@@ -518,7 +519,7 @@ impl ServeTab {
                         " {}/{} rpl:{}",
                         sample.spec_accepted, sample.spec_drafted, sample.spec_replayed
                     ),
-                    THEME.text_dim,
+                    theme().text_dim,
                 ),
             ]),
             Line::from(vec![
@@ -531,7 +532,7 @@ impl ServeTab {
                         sample.in_flight,
                         sample.total_requests
                     ),
-                    THEME.text_dim,
+                    theme().text_dim,
                 ),
             ]),
         ];
@@ -549,7 +550,7 @@ impl ServeTab {
                         r.spec_accepted,
                         r.spec_drafted
                     ),
-                    THEME.text_dim,
+                    theme().text_dim,
                 )));
             }
         }
@@ -635,12 +636,12 @@ impl FormTab for ServeTab {
         match (&self.panel.run, &self.serving) {
             (RunState::Running { .. }, Some((url, since))) => {
                 extras.push(Line::from(vec![
-                    Span::styled("  ✓ Serving   ", THEME.status_success),
-                    Span::styled(url.clone(), THEME.kv_value),
+                    Span::styled("  ✓ Serving   ", theme().status_success),
+                    Span::styled(url.clone(), theme().kv_value),
                 ]));
                 extras.push(Line::from(vec![
-                    Span::styled("  Up for      ", THEME.kv_key),
-                    Span::styled(format_duration(since.elapsed()), THEME.kv_value),
+                    Span::styled("  Up for      ", theme().kv_key),
+                    Span::styled(format_duration(since.elapsed()), theme().kv_value),
                 ]));
                 let mut apis = vec![
                     "/v1/chat/completions",
@@ -673,13 +674,13 @@ impl FormTab for ServeTab {
                 }
                 extras.push(Line::from(Span::styled(
                     format!("  API: {}", apis.join(", ")),
-                    THEME.text_dim,
+                    theme().text_dim,
                 )));
             }
             (RunState::Running { .. }, None) => {
                 extras.push(Line::from(Span::styled(
                     format!("  Waiting for {} to answer...", self.bind_url()),
-                    THEME.text_warning,
+                    theme().text_warning,
                 )));
             }
             _ => {}

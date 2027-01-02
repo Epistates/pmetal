@@ -5,6 +5,7 @@
 //! tab content and capture all key events while open.
 
 use crossterm::event::{KeyCode, KeyEvent};
+use pmetal_core::recipes::JobRecipe;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::{Line, Span};
@@ -13,8 +14,13 @@ use ratatui::widgets::{
     StatefulWidget, Table, TableState, Widget, Wrap,
 };
 
+use crate::tui::modal_extras::{
+    publish_list_rows, render_command_palette, render_recipe_picker, render_theme_picker,
+};
+use crate::tui::mouse::{HitTarget, ModalBtn, publish};
+use crate::tui::palette::{PaletteItem, PaletteTarget, filter_palette_items};
 use crate::tui::tabs::Tab;
-use crate::tui::theme::THEME;
+use crate::tui::theme::{ThemeId, theme};
 
 /// Actions that a modal can produce when dismissed.
 #[derive(Debug, Clone)]
@@ -31,8 +37,12 @@ pub enum ModalAction {
     TextSubmitted(String),
     /// User wants to download a model from HF search results.
     HfDownload(String),
-    /// User picked a tab to jump to.
-    SelectTab(Tab),
+    /// User picked a Command Palette item.
+    PaletteSelected(PaletteTarget),
+    /// User confirmed a theme in the live-preview theme picker.
+    SelectTheme(ThemeId),
+    /// User applied a canonical recipe preset to a form tab.
+    ApplyRecipe { tab: Tab, recipe_id: String },
 }
 
 /// A modal dialog.
@@ -83,13 +93,23 @@ pub enum Modal {
     },
     /// Contextual help overlay showing global + per-tab keybindings.
     Help { tab: Tab, scroll: usize },
-    /// Jump-to-tab palette.
-    ///
-    /// `Alt+1-9` only reaches the first nine tabs, and cycling with
-    /// Tab is up to ten presses. This lists every tab and filters as you type.
-    TabPicker {
+    /// Fuzzy Command Palette: tabs, smart-routed models, global actions, and recipes.
+    CommandPalette {
+        items: Vec<PaletteItem>,
         list_state: ListState,
         search: String,
+    },
+    /// Live-preview Theme Picker (`T` or header Theme button).
+    ThemePicker {
+        selected: ThemeId,
+        original: ThemeId,
+        list_state: ListState,
+    },
+    /// Active-form recipe/preset picker (`P`).
+    RecipePicker {
+        tab: Tab,
+        recipes: Vec<JobRecipe>,
+        list_state: ListState,
     },
 }
 
@@ -178,15 +198,150 @@ impl Modal {
         Modal::Help { tab, scroll: 0 }
     }
 
-    pub fn tab_picker(current: Tab) -> Self {
+    pub fn command_palette(items: Vec<PaletteItem>) -> Self {
         let mut state = ListState::default();
-        state.select(Some(
-            Tab::ALL.iter().position(|t| *t == current).unwrap_or(0),
-        ));
-        Modal::TabPicker {
+        if !items.is_empty() {
+            state.select(Some(0));
+        }
+        Modal::CommandPalette {
+            items,
             list_state: state,
             search: String::new(),
         }
+    }
+
+    pub fn theme_picker(current: ThemeId) -> Self {
+        let idx = ThemeId::ALL.iter().position(|&t| t == current).unwrap_or(0);
+        let mut state = ListState::default();
+        state.select(Some(idx));
+        Modal::ThemePicker {
+            selected: current,
+            original: current,
+            list_state: state,
+        }
+    }
+
+    pub fn recipe_picker(tab: Tab, recipes: Vec<JobRecipe>) -> Self {
+        let mut state = ListState::default();
+        if !recipes.is_empty() {
+            state.select(Some(0));
+        }
+        Modal::RecipePicker {
+            tab,
+            recipes,
+            list_state: state,
+        }
+    }
+
+    /// Theme currently highlighted in a live-preview `ThemePicker`, if open.
+    pub fn preview_theme(&self) -> Option<ThemeId> {
+        match self {
+            Modal::ThemePicker { selected, .. } => Some(*selected),
+            _ => None,
+        }
+    }
+
+    /// Handle a mouse click on a rendered `ModalRow(row)`.
+    pub fn handle_mouse_row(&mut self, row: usize, double: bool) -> Option<ModalAction> {
+        match self {
+            Modal::ModelPicker {
+                models,
+                table_state,
+                search,
+                ..
+            } => {
+                let filtered = filtered_models(models, search);
+                if row < filtered.len() {
+                    table_state.select(Some(row));
+                    if double {
+                        return Some(ModalAction::SelectModel(filtered[row].id.clone()));
+                    }
+                }
+                None
+            }
+            Modal::DatasetPicker {
+                datasets,
+                list_state,
+                search,
+                ..
+            } => {
+                let filtered = filtered_datasets(datasets, search);
+                if row < filtered.len() {
+                    list_state.select(Some(row));
+                    if double {
+                        return Some(ModalAction::SelectDataset(filtered[row].path.clone()));
+                    }
+                }
+                None
+            }
+            Modal::CommandPalette {
+                items,
+                list_state,
+                search,
+            } => {
+                let filtered = filter_palette_items(items, search);
+                if row < filtered.len() {
+                    list_state.select(Some(row));
+                    if double {
+                        return Some(ModalAction::PaletteSelected(filtered[row].target.clone()));
+                    }
+                }
+                None
+            }
+            Modal::ThemePicker {
+                selected,
+                list_state,
+                ..
+            } => {
+                if let Some(&id) = ThemeId::ALL.get(row) {
+                    *selected = id;
+                    list_state.select(Some(row));
+                    if double {
+                        return Some(ModalAction::SelectTheme(id));
+                    }
+                }
+                None
+            }
+            Modal::RecipePicker {
+                tab,
+                recipes,
+                list_state,
+            } => {
+                if let Some(r) = recipes.get(row) {
+                    list_state.select(Some(row));
+                    if double {
+                        return Some(ModalAction::ApplyRecipe {
+                            tab: *tab,
+                            recipe_id: r.id.clone(),
+                        });
+                    }
+                }
+                None
+            }
+            Modal::HfSearch {
+                entries,
+                table_state,
+            } => {
+                if let Some(e) = entries.get(row) {
+                    table_state.select(Some(row));
+                    if double {
+                        return Some(ModalAction::HfDownload(e.model_id.clone()));
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// Scroll the active modal's list/body via mouse wheel.
+    pub fn handle_mouse_scroll(&mut self, down: bool) {
+        let step_key = if down {
+            KeyCode::Down
+        } else {
+            KeyCode::Up
+        };
+        let _ = self.handle_key(KeyEvent::new(step_key, crossterm::event::KeyModifiers::NONE));
     }
 
     pub fn error(title: impl Into<String>, message: impl Into<String>) -> Self {
@@ -383,51 +538,6 @@ impl Modal {
                 _ => None,
             },
 
-            Modal::TabPicker { list_state, search } => match key.code {
-                KeyCode::Esc => Some(ModalAction::None),
-                KeyCode::Backspace => {
-                    search.pop();
-                    let max_idx = filtered_tabs(search).len().saturating_sub(1);
-                    if let Some(i) = list_state.selected() {
-                        if i > max_idx {
-                            list_state.select(Some(max_idx));
-                        }
-                    }
-                    None
-                }
-                KeyCode::Down => {
-                    let count = filtered_tabs(search).len();
-                    if count > 0 {
-                        let i = list_state.selected().map_or(0, |i| (i + 1) % count);
-                        list_state.select(Some(i));
-                    }
-                    None
-                }
-                KeyCode::Up => {
-                    let count = filtered_tabs(search).len();
-                    if count > 0 {
-                        let i = list_state.selected().map_or(0, |i| (i + count - 1) % count);
-                        list_state.select(Some(i));
-                    }
-                    None
-                }
-                KeyCode::Enter => {
-                    let filtered = filtered_tabs(search);
-                    list_state
-                        .selected()
-                        .and_then(|i| filtered.get(i).copied())
-                        .map(ModalAction::SelectTab)
-                }
-                // Every printable key filters; j/k would otherwise shadow the
-                // letters in tab names.
-                KeyCode::Char(c) => {
-                    search.push(c);
-                    list_state.select(Some(0));
-                    None
-                }
-                _ => None,
-            },
-
             Modal::DatasetPicker {
                 datasets,
                 list_state,
@@ -541,6 +651,114 @@ impl Modal {
                 _ => None,
             },
 
+            Modal::CommandPalette {
+                items,
+                list_state,
+                search,
+            } => match key.code {
+                KeyCode::Esc => Some(ModalAction::None),
+                KeyCode::Backspace => {
+                    search.pop();
+                    let max_idx = filter_palette_items(items, search).len().saturating_sub(1);
+                    if let Some(i) = list_state.selected()
+                        && i > max_idx
+                    {
+                        list_state.select(Some(max_idx));
+                    }
+                    None
+                }
+                KeyCode::Down => {
+                    let count = filter_palette_items(items, search).len();
+                    if count > 0 {
+                        let i = list_state.selected().map_or(0, |i| (i + 1) % count);
+                        list_state.select(Some(i));
+                    }
+                    None
+                }
+                KeyCode::Up => {
+                    let count = filter_palette_items(items, search).len();
+                    if count > 0 {
+                        let i = list_state.selected().map_or(0, |i| (i + count - 1) % count);
+                        list_state.select(Some(i));
+                    }
+                    None
+                }
+                KeyCode::Enter => {
+                    let filtered = filter_palette_items(items, search);
+                    list_state
+                        .selected()
+                        .and_then(|i| filtered.get(i))
+                        .map(|item| ModalAction::PaletteSelected(item.target.clone()))
+                }
+                KeyCode::Char(c)
+                    if !key
+                        .modifiers
+                        .intersects(crossterm::event::KeyModifiers::CONTROL) =>
+                {
+                    search.push(c);
+                    list_state.select(Some(0));
+                    None
+                }
+                _ => None,
+            },
+
+            Modal::ThemePicker {
+                selected,
+                original,
+                list_state,
+            } => match key.code {
+                KeyCode::Esc | KeyCode::Char('q') => {
+                    *selected = *original;
+                    Some(ModalAction::None)
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    *selected = selected.next();
+                    let idx = ThemeId::ALL.iter().position(|&t| t == *selected).unwrap_or(0);
+                    list_state.select(Some(idx));
+                    None
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    *selected = selected.prev();
+                    let idx = ThemeId::ALL.iter().position(|&t| t == *selected).unwrap_or(0);
+                    list_state.select(Some(idx));
+                    None
+                }
+                KeyCode::Enter => Some(ModalAction::SelectTheme(*selected)),
+                _ => None,
+            },
+
+            Modal::RecipePicker {
+                tab,
+                recipes,
+                list_state,
+            } => match key.code {
+                KeyCode::Esc | KeyCode::Char('q') => Some(ModalAction::None),
+                KeyCode::Down | KeyCode::Char('j') => {
+                    if !recipes.is_empty() {
+                        let i = list_state.selected().map_or(0, |i| (i + 1) % recipes.len());
+                        list_state.select(Some(i));
+                    }
+                    None
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    if !recipes.is_empty() {
+                        let i = list_state
+                            .selected()
+                            .map_or(0, |i| (i + recipes.len() - 1) % recipes.len());
+                        list_state.select(Some(i));
+                    }
+                    None
+                }
+                KeyCode::Enter => list_state
+                    .selected()
+                    .and_then(|i| recipes.get(i))
+                    .map(|r| ModalAction::ApplyRecipe {
+                        tab: *tab,
+                        recipe_id: r.id.clone(),
+                    }),
+                _ => None,
+            },
+
             Modal::Help { scroll, .. } => match key.code {
                 KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') | KeyCode::Char('?') => {
                     Some(ModalAction::None)
@@ -603,7 +821,9 @@ impl Modal {
                 append_clean(search, None);
                 list_state.select(Some(0));
             }
-            Modal::TabPicker { list_state, search } => {
+            Modal::CommandPalette {
+                list_state, search, ..
+            } => {
                 append_clean(search, None);
                 list_state.select(Some(0));
             }
@@ -615,10 +835,13 @@ impl Modal {
 
     /// Render the modal as an overlay on the given area.
     pub fn render(&mut self, area: Rect, buf: &mut Buffer) {
+        let t = theme();
+        buf.set_style(area, t.modal_backdrop);
+        publish(area, HitTarget::ModalBackdrop);
         let popup_area = centered_rect(area, self.width_pct(), self.height_pct());
 
-        // Clear the area behind the modal
         Clear.render(popup_area, buf);
+        publish(popup_area, HitTarget::Pane(crate::tui::mouse::PaneId::ModalBody));
 
         match self {
             Modal::Confirm {
@@ -645,10 +868,10 @@ impl Modal {
                 searching,
             } => render_dataset_picker(popup_area, buf, datasets, list_state, search, *searching),
             Modal::Error { title, message } => {
-                render_message_modal(popup_area, buf, title, message, THEME.text_error)
+                render_message_modal(popup_area, buf, title, message, t.text_error)
             }
             Modal::Info { title, message } => {
-                render_message_modal(popup_area, buf, title, message, THEME.block_focused)
+                render_message_modal(popup_area, buf, title, message, t.block_focused)
             }
             Modal::Progress {
                 title,
@@ -660,9 +883,21 @@ impl Modal {
                 table_state,
             } => render_hf_search(popup_area, buf, entries, table_state),
             Modal::Help { tab, scroll } => render_help(popup_area, buf, *tab, scroll),
-            Modal::TabPicker { list_state, search } => {
-                render_tab_picker(popup_area, buf, list_state, search)
-            }
+            Modal::CommandPalette {
+                items,
+                list_state,
+                search,
+            } => render_command_palette(popup_area, buf, items, list_state, search),
+            Modal::ThemePicker {
+                selected,
+                list_state,
+                ..
+            } => render_theme_picker(popup_area, buf, *selected, list_state),
+            Modal::RecipePicker {
+                tab,
+                recipes,
+                list_state,
+            } => render_recipe_picker(popup_area, buf, *tab, recipes, list_state),
         }
     }
 
@@ -673,10 +908,11 @@ impl Modal {
             | Modal::Info { .. }
             | Modal::Progress { .. } => 50,
             Modal::TextInput { .. } => 60,
-            Modal::ModelPicker { .. } | Modal::DatasetPicker { .. } => 70,
+            Modal::ModelPicker { .. } | Modal::DatasetPicker { .. } | Modal::RecipePicker { .. } => 70,
+            Modal::CommandPalette { .. } => 76,
+            Modal::ThemePicker { .. } => 62,
             Modal::HfSearch { .. } => 85,
             Modal::Help { .. } => 65,
-            Modal::TabPicker { .. } => 45,
         }
     }
 
@@ -685,10 +921,11 @@ impl Modal {
             Modal::Confirm { .. } => 30,
             Modal::TextInput { .. } => 20,
             Modal::Error { .. } | Modal::Info { .. } | Modal::Progress { .. } => 25,
-            Modal::ModelPicker { .. } | Modal::DatasetPicker { .. } => 60,
+            Modal::ModelPicker { .. } | Modal::DatasetPicker { .. } | Modal::RecipePicker { .. } => 60,
+            Modal::CommandPalette { .. } => 72,
+            Modal::ThemePicker { .. } => 72,
             Modal::HfSearch { .. } => 70,
             Modal::Help { .. } => 75,
-            Modal::TabPicker { .. } => 70,
         }
     }
 }
@@ -698,9 +935,9 @@ impl Modal {
 fn render_confirm(area: Rect, buf: &mut Buffer, title: &str, lines: &[String], selected: bool) {
     let block = Block::default()
         .title(format!(" {title} "))
-        .title_style(THEME.block_title_focused)
+        .title_style(theme().block_title_focused)
         .borders(Borders::ALL)
-        .border_style(THEME.block_focused);
+        .border_style(theme().block_focused);
     let inner = block.inner(area);
     block.render(area, buf);
 
@@ -714,7 +951,7 @@ fn render_confirm(area: Rect, buf: &mut Buffer, title: &str, lines: &[String], s
     // Message lines
     let msg_lines: Vec<Line<'_>> = lines
         .iter()
-        .map(|l| Line::from(Span::styled(l.as_str(), THEME.text)))
+        .map(|l| Line::from(Span::styled(l.as_str(), theme().text)))
         .collect();
     Paragraph::new(msg_lines)
         .wrap(Wrap { trim: false })
@@ -722,23 +959,22 @@ fn render_confirm(area: Rect, buf: &mut Buffer, title: &str, lines: &[String], s
 
     // Buttons
     let yes_style = if selected {
-        THEME.table_selected
+        theme().table_selected
     } else {
-        THEME.text_dim
+        theme().text_dim
     };
     let no_style = if !selected {
-        THEME.table_selected
+        theme().table_selected
     } else {
-        THEME.text_dim
+        theme().text_dim
     };
 
-    Line::from(vec![
-        Span::raw("      "),
-        Span::styled("  [Y]es  ", yes_style),
-        Span::raw("    "),
-        Span::styled("  [N]o  ", no_style),
-    ])
-    .render(button_area, buf);
+    let yes_rect = Rect::new(button_area.x.saturating_add(6), button_area.y, 9, 1);
+    let no_rect = Rect::new(yes_rect.right().saturating_add(4), button_area.y, 8, 1);
+    Line::from(Span::styled("  [Y]es  ", yes_style)).render(yes_rect, buf);
+    Line::from(Span::styled("  [N]o  ", no_style)).render(no_rect, buf);
+    publish(yes_rect, HitTarget::ModalButton(ModalBtn::Yes));
+    publish(no_rect, HitTarget::ModalButton(ModalBtn::No));
 }
 
 fn render_text_input(
@@ -751,9 +987,9 @@ fn render_text_input(
 ) {
     let block = Block::default()
         .title(format!(" {title} "))
-        .title_style(THEME.block_title_focused)
+        .title_style(theme().block_title_focused)
         .borders(Borders::ALL)
-        .border_style(THEME.block_focused);
+        .border_style(theme().block_focused);
     let inner = block.inner(area);
     block.render(area, buf);
 
@@ -764,11 +1000,11 @@ fn render_text_input(
     ])
     .areas(inner);
 
-    Line::from(Span::styled(prompt, THEME.text_dim)).render(prompt_area, buf);
+    Line::from(Span::styled(prompt, theme().text_dim)).render(prompt_area, buf);
 
     let input_block = Block::default()
         .borders(Borders::ALL)
-        .border_style(THEME.block_focused);
+        .border_style(theme().block_focused);
     let shown;
     let display = if value.is_empty() {
         "▏"
@@ -782,7 +1018,7 @@ fn render_text_input(
         shown = chars[skip..].iter().collect::<String>();
         shown.as_str()
     };
-    let style = THEME.text_bright;
+    let style = theme().text_bright;
     Paragraph::new(display)
         .style(style)
         .block(input_block)
@@ -790,7 +1026,7 @@ fn render_text_input(
 
     Line::from(Span::styled(
         "Enter to confirm, Esc to cancel",
-        THEME.text_muted,
+        theme().text_muted,
     ))
     .render(help_area, buf);
 }
@@ -810,9 +1046,9 @@ fn render_model_picker(
     };
     let block = Block::default()
         .title(title)
-        .title_style(THEME.block_title_focused)
+        .title_style(theme().block_title_focused)
         .borders(Borders::ALL)
-        .border_style(THEME.block_focused);
+        .border_style(theme().block_focused);
 
     let filtered = filtered_models(models, search);
 
@@ -822,7 +1058,7 @@ fn render_model_picker(
         } else {
             "\n  No models match search."
         })
-        .style(THEME.text_muted)
+        .style(theme().text_muted)
         .block(block)
         .render(area, buf);
         return;
@@ -834,15 +1070,15 @@ fn render_model_picker(
     let [table_area, help_area] =
         Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(inner);
 
-    let header = Row::new(vec!["Model ID", "Details"]).style(THEME.table_header);
+    let header = Row::new(vec!["Model ID", "Details"]).style(theme().table_header);
     let rows: Vec<Row<'_>> = filtered
         .iter()
         .enumerate()
         .map(|(i, entry)| {
             let style = if i % 2 == 0 {
-                THEME.table_row
+                theme().table_row
             } else {
-                THEME.table_row_alt
+                theme().table_row_alt
             };
             Row::new(vec![
                 Cell::new(entry.id.clone()),
@@ -857,76 +1093,20 @@ fn render_model_picker(
         [Constraint::Percentage(60), Constraint::Percentage(40)],
     )
     .header(header)
-    .row_highlight_style(THEME.table_selected)
+    .row_highlight_style(theme().table_selected)
     .highlight_spacing(HighlightSpacing::Always);
 
     StatefulWidget::render(table, table_area, buf, table_state);
+    let body_area = Rect::new(
+        table_area.x,
+        table_area.y.saturating_add(1),
+        table_area.width,
+        table_area.height.saturating_sub(1),
+    );
+    publish_list_rows(body_area, table_state.offset(), filtered.len());
     Paragraph::new(Line::from(Span::styled(
         " /: filter  j/k: move  Enter: select  Esc: cancel",
-        THEME.text_muted,
-    )))
-    .render(help_area, buf);
-}
-
-/// Return the subset of `datasets` whose `id` or `path` contains `search`
-/// (case-insensitive).  Returns the full slice when `search` is empty.
-/// Tabs whose name contains `search`, case-insensitively.
-fn filtered_tabs(search: &str) -> Vec<Tab> {
-    if search.is_empty() {
-        return Tab::ALL.to_vec();
-    }
-    let lower = search.to_lowercase();
-    Tab::ALL
-        .iter()
-        .copied()
-        .filter(|t| t.to_string().to_lowercase().contains(&lower))
-        .collect()
-}
-
-fn render_tab_picker(area: Rect, buf: &mut Buffer, list_state: &mut ListState, search: &str) {
-    let title = if search.is_empty() {
-        " Go to Tab ".to_string()
-    } else {
-        format!(" Go to Tab [{search}] ")
-    };
-    let block = Block::default()
-        .title(title)
-        .title_style(THEME.block_title_focused)
-        .borders(Borders::ALL)
-        .border_style(THEME.block_focused);
-
-    let filtered = filtered_tabs(search);
-    if filtered.is_empty() {
-        Paragraph::new("\n  No tab matches.")
-            .style(THEME.text_muted)
-            .block(block)
-            .render(area, buf);
-        return;
-    }
-
-    let inner = block.inner(area);
-    block.render(area, buf);
-
-    let [list_area, help_area] =
-        Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(inner);
-
-    let items: Vec<ListItem<'_>> = filtered
-        .iter()
-        .map(|tab| {
-            ListItem::new(Line::from(vec![
-                Span::styled(format!(" {} ", tab.icon()), THEME.text_dim),
-                Span::styled(tab.to_string(), THEME.kv_value),
-            ]))
-        })
-        .collect();
-
-    let list = List::new(items)
-        .highlight_style(THEME.table_selected)
-        .highlight_symbol("> ");
-    StatefulWidget::render(list, list_area, buf, list_state);
-    Paragraph::new(Line::from(Span::styled(
-        " Type to filter  Up/Down: move  Enter: jump  Esc: cancel",
-        THEME.text_muted,
+        theme().text_muted,
     )))
     .render(help_area, buf);
 }
@@ -960,9 +1140,9 @@ fn render_dataset_picker(
     };
     let block = Block::default()
         .title(title)
-        .title_style(THEME.block_title_focused)
+        .title_style(theme().block_title_focused)
         .borders(Borders::ALL)
-        .border_style(THEME.block_focused);
+        .border_style(theme().block_focused);
 
     let filtered = filtered_datasets(datasets, search);
 
@@ -972,7 +1152,7 @@ fn render_dataset_picker(
         } else {
             "\n  No datasets match search."
         })
-        .style(THEME.text_muted)
+        .style(theme().text_muted)
         .block(block)
         .render(area, buf);
         return;
@@ -988,19 +1168,20 @@ fn render_dataset_picker(
         .iter()
         .map(|ds| {
             ListItem::new(Line::from(vec![
-                Span::styled(ds.id.as_str(), THEME.kv_value),
+                Span::styled(ds.id.as_str(), theme().kv_value),
                 Span::raw("  "),
-                Span::styled(ds.detail.as_str(), THEME.text_dim),
+                Span::styled(ds.detail.as_str(), theme().text_dim),
             ]))
         })
         .collect();
 
-    let list = List::new(items).highlight_style(THEME.table_selected);
+    let list = List::new(items).highlight_style(theme().table_selected);
 
     StatefulWidget::render(list, list_area, buf, list_state);
+    publish_list_rows(list_area, list_state.offset(), filtered.len());
     Paragraph::new(Line::from(Span::styled(
         " /: filter  j/k: move  Enter: select  Esc: cancel",
-        THEME.text_muted,
+        theme().text_muted,
     )))
     .render(help_area, buf);
 }
@@ -1028,23 +1209,24 @@ fn render_message_modal(
     .areas(inner);
 
     Paragraph::new(message)
-        .style(THEME.text)
+        .style(theme().text)
         .wrap(Wrap { trim: false })
         .render(msg_area, buf);
 
     Line::from(Span::styled(
         "Press Enter or Esc to close",
-        THEME.text_muted,
+        theme().text_muted,
     ))
     .render(help_area, buf);
+    publish(help_area, HitTarget::ModalButton(ModalBtn::Close));
 }
 
 fn render_progress(area: Rect, buf: &mut Buffer, title: &str, message: &str, progress: f64) {
     let block = Block::default()
         .title(format!(" {title} "))
-        .title_style(THEME.block_title_focused)
+        .title_style(theme().block_title_focused)
         .borders(Borders::ALL)
-        .border_style(THEME.block_focused);
+        .border_style(theme().block_focused);
     let inner = block.inner(area);
     block.render(area, buf);
 
@@ -1052,14 +1234,14 @@ fn render_progress(area: Rect, buf: &mut Buffer, title: &str, message: &str, pro
         Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(inner);
 
     Paragraph::new(message)
-        .style(THEME.text)
+        .style(theme().text)
         .wrap(Wrap { trim: false })
         .render(msg_area, buf);
 
     if progress > 0.0 {
         let pct = (progress * 100.0) as u16;
         ratatui::widgets::Gauge::default()
-            .gauge_style(THEME.status_running)
+            .gauge_style(theme().status_running)
             .ratio(progress.clamp(0.0, 1.0))
             .label(format!("{pct}%"))
             .render(gauge_area, buf);
@@ -1073,8 +1255,8 @@ fn render_progress(area: Rect, buf: &mut Buffer, title: &str, message: &str, pro
             .unwrap_or(0) as usize)
             % FRAMES.len();
         Line::from(vec![
-            Span::styled(format!("{} ", FRAMES[tick]), THEME.status_running),
-            Span::styled("Working…", THEME.text_muted),
+            Span::styled(format!("{} ", FRAMES[tick]), theme().status_running),
+            Span::styled("Working…", theme().text_muted),
         ])
         .render(gauge_area, buf);
     }
@@ -1088,13 +1270,13 @@ fn render_hf_search(
 ) {
     let block = Block::default()
         .title(" HuggingFace Hub Search ")
-        .title_style(THEME.block_title_focused)
+        .title_style(theme().block_title_focused)
         .borders(Borders::ALL)
-        .border_style(THEME.block_focused);
+        .border_style(theme().block_focused);
 
     if entries.is_empty() {
         Paragraph::new("\n  No results found.")
-            .style(THEME.text_muted)
+            .style(theme().text_muted)
             .block(block)
             .render(area, buf);
         return;
@@ -1114,7 +1296,7 @@ fn render_hf_search(
         "Fit",
         "tok/s",
     ])
-    .style(THEME.table_header)
+    .style(theme().table_header)
     .height(1);
 
     let rows: Vec<Row<'_>> = entries
@@ -1122,9 +1304,9 @@ fn render_hf_search(
         .enumerate()
         .map(|(i, entry)| {
             let base_style = if i % 2 == 0 {
-                THEME.table_row
+                theme().table_row
             } else {
-                THEME.table_row_alt
+                theme().table_row_alt
             };
             let fit_style = crate::tui::tabs::fit_style(entry.fit_level);
             Row::new(vec![
@@ -1151,18 +1333,25 @@ fn render_hf_search(
         ],
     )
     .header(header)
-    .row_highlight_style(THEME.table_selected)
+    .row_highlight_style(theme().table_selected)
     .highlight_spacing(HighlightSpacing::Always);
 
     StatefulWidget::render(table, table_area, buf, table_state);
+    let body_area = Rect::new(
+        table_area.x,
+        table_area.y.saturating_add(1),
+        table_area.width,
+        table_area.height.saturating_sub(1),
+    );
+    publish_list_rows(body_area, table_state.offset(), entries.len());
 
     Line::from(vec![
-        Span::styled("j/k", THEME.footer_key),
-        Span::styled(" navigate  ", THEME.text_muted),
-        Span::styled("Enter/d", THEME.footer_key),
-        Span::styled(" download  ", THEME.text_muted),
-        Span::styled("Esc", THEME.footer_key),
-        Span::styled(" close", THEME.text_muted),
+        Span::styled("j/k", theme().footer_key),
+        Span::styled(" navigate  ", theme().text_muted),
+        Span::styled("Enter/d", theme().footer_key),
+        Span::styled(" download  ", theme().text_muted),
+        Span::styled("Esc", theme().footer_key),
+        Span::styled(" close", theme().text_muted),
     ])
     .render(help_area, buf);
 }
@@ -1186,9 +1375,9 @@ fn filtered_models<'a>(models: &'a [PickerEntry], search: &str) -> Vec<&'a Picke
 fn render_help(area: Rect, buf: &mut Buffer, tab: Tab, scroll: &mut usize) {
     let block = Block::default()
         .title(format!(" Help — {tab} "))
-        .title_style(THEME.block_title_focused)
+        .title_style(theme().block_title_focused)
         .borders(Borders::ALL)
-        .border_style(THEME.block_focused);
+        .border_style(theme().block_focused);
     let inner = block.inner(area);
     block.render(area, buf);
 
@@ -1196,11 +1385,11 @@ fn render_help(area: Rect, buf: &mut Buffer, tab: Tab, scroll: &mut usize) {
         Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(inner);
 
     let mut lines: Vec<Line<'_>> = Vec::new();
-    let section = |title: String| Line::from(Span::styled(title, THEME.kv_key));
+    let section = |title: String| Line::from(Span::styled(title, theme().kv_key));
     let row = |b: &crate::tui::keys::Binding| {
         Line::from(vec![
-            Span::styled(format!("  {:<18}", b.keys), THEME.footer_key),
-            Span::styled(b.help, THEME.text),
+            Span::styled(format!("  {:<18}", b.keys), theme().footer_key),
+            Span::styled(b.help, theme().text),
         ])
     };
     lines.push(section(" Global".to_string()));
@@ -1216,7 +1405,7 @@ fn render_help(area: Rect, buf: &mut Buffer, tab: Tab, scroll: &mut usize) {
     if own.is_empty() {
         lines.push(Line::from(Span::styled(
             "  (no tab-specific bindings)",
-            THEME.text_muted,
+            theme().text_muted,
         )));
     } else {
         lines.extend(own.iter().map(row));
@@ -1225,11 +1414,11 @@ fn render_help(area: Rect, buf: &mut Buffer, tab: Tab, scroll: &mut usize) {
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
             "  While a field is being edited every key is typed into it: Enter applies,",
-            THEME.text_dim,
+            theme().text_dim,
         )));
         lines.push(Line::from(Span::styled(
             "  Esc cancels, Ctrl+U clears, and pasting works.",
-            THEME.text_dim,
+            theme().text_dim,
         )));
     }
 
@@ -1247,7 +1436,7 @@ fn render_help(area: Rect, buf: &mut Buffer, tab: Tab, scroll: &mut usize) {
     } else {
         " ? or Esc to close"
     };
-    Paragraph::new(Line::from(Span::styled(hint, THEME.text_muted))).render(footer_area, buf);
+    Paragraph::new(Line::from(Span::styled(hint, theme().text_muted))).render(footer_area, buf);
 }
 
 /// Compute a centered rectangle within `area` at the given percentage.

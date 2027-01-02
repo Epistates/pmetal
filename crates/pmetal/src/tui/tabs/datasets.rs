@@ -16,12 +16,15 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Cell, Paragraph, Row, ScrollbarState, TableState, Widget, Wrap};
 
+use crate::tui::mouse::{DividerId, HitTarget, PaneId, ScrollTarget, TableTarget, publish};
 use crate::tui::tabs::custom_dirs::CustomDirs;
+use crate::tui::tabs::datasets_ops::{DatasetOp, build_op_form, build_op_plan};
 use crate::tui::tabs::{
-    kv_line, panel_block, render_panel, render_table_with_scrollbar, table_next, table_prev,
+    kv_line, panel_block, render_panel, render_table_interactive, table_next, table_prev,
     table_row_style, table_select,
 };
-use crate::tui::theme::THEME;
+use crate::tui::theme::theme;
+use crate::tui::widgets::{FormIssue, FormTabState};
 
 /// Whether the training loader can read a dataset.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -359,6 +362,8 @@ pub struct DatasetsTab {
     pub custom_dirs: CustomDirs,
     /// A scan is running.
     pub loading: bool,
+    /// Optional active inline operation form (`preview`, `filter`, `split`, `template`).
+    pub op_form: Option<(DatasetOp, FormTabState)>,
     hub_cache_override: Option<PathBuf>,
 }
 
@@ -375,6 +380,7 @@ impl DatasetsTab {
             ],
             custom_dirs: CustomDirs::datasets(),
             loading: true,
+            op_form: None,
             hub_cache_override: None,
         }
     }
@@ -447,6 +453,41 @@ impl DatasetsTab {
             .selected()
             .and_then(|i| self.datasets.get(i))
     }
+
+    pub fn select_row(&mut self, row: usize) {
+        if row < self.datasets.len() {
+            table_select(
+                &mut self.table_state,
+                &mut self.scrollbar_state,
+                self.datasets.len(),
+                Some(row),
+            );
+        }
+    }
+
+    pub fn scroll_to_offset(&mut self, offset: usize) {
+        if !self.datasets.is_empty() {
+            let max = self.datasets.len().saturating_sub(1);
+            *self.table_state.offset_mut() = offset.min(max);
+        }
+    }
+
+    pub fn open_op(&mut self, op: DatasetOp) -> bool {
+        let Some(ds) = self.selected_dataset() else {
+            return false;
+        };
+        self.op_form = Some((op, build_op_form(op, &ds.path)));
+        true
+    }
+
+    pub fn close_op(&mut self) {
+        self.op_form = None;
+    }
+
+    pub fn active_op_plan(&self) -> Option<(DatasetOp, Result<crate::tui::jobs::LaunchPlan, Vec<FormIssue>>)> {
+        let (op, form) = self.op_form.as_ref()?;
+        Some((*op, build_op_plan(*op, form)))
+    }
 }
 
 impl Default for DatasetsTab {
@@ -457,12 +498,31 @@ impl Default for DatasetsTab {
 
 impl Widget for &mut DatasetsTab {
     fn render(self, area: Rect, buf: &mut Buffer) {
+        self.render_with_split(area, buf, 50);
+    }
+}
+
+impl DatasetsTab {
+    pub fn render_with_split(&mut self, area: Rect, buf: &mut Buffer, split_pct: u16) {
+        let pct = split_pct.clamp(25, 75);
         let [table_area, detail_area] =
-            Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)])
+            Layout::horizontal([Constraint::Percentage(pct), Constraint::Percentage(100 - pct)])
                 .areas(area);
 
         self.render_table(table_area, buf);
-        self.render_detail(detail_area, buf);
+        if let Some((op, form)) = self.op_form.as_mut() {
+            let title = format!("{} (S: run, Esc: close)", op.title());
+            form.render_list(detail_area, buf, &title);
+        } else {
+            self.render_detail(detail_area, buf);
+        }
+        publish(
+            Rect::new(table_area.right().saturating_sub(1), area.y, 2, area.height),
+            HitTarget::Divider {
+                id: DividerId::DatasetsSplit,
+                vertical: true,
+            },
+        );
     }
 }
 
@@ -472,21 +532,21 @@ impl DatasetsTab {
 
         if self.loading && self.datasets.is_empty() {
             Paragraph::new("\n  Scanning the dataset directories...")
-                .style(THEME.text_muted)
+                .style(theme().text_muted)
                 .block(block)
                 .render(area, buf);
             return;
         }
         if self.datasets.is_empty() {
             Paragraph::new("\n  No datasets found.\n\n  Scanned: ./, ./data/, ./datasets/, the HF cache\n  Add dir: press 'a' to add a custom dataset directory")
-                .style(THEME.text_muted)
+                .style(theme().text_muted)
                 .block(block)
                 .render(area, buf);
             return;
         }
 
         let header = Row::new(vec!["Name", "Format", "Size", "Status"])
-            .style(THEME.table_header)
+            .style(theme().table_header)
             .height(1);
 
         let rows: Vec<Row<'_>> = self
@@ -495,9 +555,9 @@ impl DatasetsTab {
             .enumerate()
             .map(|(i, ds)| {
                 let status_cell = match ds.readiness {
-                    Readiness::Ready(_) => Cell::new("Ready").style(THEME.text_success),
-                    Readiness::NeedsMapping => Cell::new("Map cols").style(THEME.text_warning),
-                    Readiness::Unreadable => Cell::new("Unreadable").style(THEME.text_muted),
+                    Readiness::Ready(_) => Cell::new("Ready").style(theme().text_success),
+                    Readiness::NeedsMapping => Cell::new("Map cols").style(theme().text_warning),
+                    Readiness::Unreadable => Cell::new("Unreadable").style(theme().text_muted),
                 };
                 Row::new(vec![
                     Cell::new(ds.name.clone()),
@@ -509,7 +569,8 @@ impl DatasetsTab {
             })
             .collect();
 
-        render_table_with_scrollbar(
+        publish(area, HitTarget::Pane(PaneId::DatasetsTable));
+        render_table_interactive(
             rows,
             header,
             [
@@ -523,15 +584,17 @@ impl DatasetsTab {
             buf,
             &mut self.table_state,
             &mut self.scrollbar_state,
+            Some((TableTarget::Datasets, ScrollTarget::DatasetsTable)),
         );
     }
 
     fn render_detail(&self, area: Rect, buf: &mut Buffer) {
+        publish(area, HitTarget::Pane(PaneId::DatasetsDetail));
         let inner = render_panel(" Preview ", area, buf);
 
         let Some(ds) = self.selected_dataset() else {
             Paragraph::new("Select a dataset to preview")
-                .style(THEME.text_muted)
+                .style(theme().text_muted)
                 .render(inner, buf);
             return;
         };
@@ -542,11 +605,11 @@ impl DatasetsTab {
             DatasetSource::Custom(p) => format!("Custom ({})", p.display()),
         };
         let mut lines = vec![
-            kv_line("File:", 9, ds.name.clone(), THEME.kv_value),
-            kv_line("Format:", 9, ds.format.clone(), THEME.kv_value),
-            kv_line("Size:", 9, ds.size_display(), THEME.kv_value),
-            kv_line("Source:", 9, source_label, THEME.text_dim),
-            kv_line("Path:", 9, ds.path.display().to_string(), THEME.text_dim),
+            kv_line("File:", 9, ds.name.clone(), theme().kv_value),
+            kv_line("Format:", 9, ds.format.clone(), theme().kv_value),
+            kv_line("Size:", 9, ds.size_display(), theme().kv_value),
+            kv_line("Source:", 9, source_label, theme().text_dim),
+            kv_line("Path:", 9, ds.path.display().to_string(), theme().text_dim),
         ];
         if let Some(count) = ds.sample_count {
             let shown = if ds.sample_count_estimated {
@@ -554,32 +617,40 @@ impl DatasetsTab {
             } else {
                 count.to_string()
             };
-            lines.push(kv_line("Samples:", 9, shown, THEME.kv_value));
+            lines.push(kv_line("Samples:", 9, shown, theme().kv_value));
         }
         let status_style = match ds.readiness {
-            Readiness::Ready(_) => THEME.text_success,
-            Readiness::NeedsMapping => THEME.text_warning,
-            Readiness::Unreadable => THEME.text_muted,
+            Readiness::Ready(_) => theme().text_success,
+            Readiness::NeedsMapping => theme().text_warning,
+            Readiness::Unreadable => theme().text_muted,
         };
         lines.push(kv_line("Status:", 9, ds.readiness.label(), status_style));
 
         if !ds.columns.is_empty() {
             lines.push(Line::from(""));
-            lines.push(Line::from(Span::styled("Columns:", THEME.kv_key)));
+            lines.push(Line::from(Span::styled("Columns:", theme().kv_key)));
             for col in &ds.columns {
                 lines.push(Line::from(Span::styled(
                     format!("  - {col}"),
-                    THEME.text_dim,
+                    theme().text_dim,
                 )));
             }
         }
         if let Some(preview) = &ds.preview {
             lines.push(Line::from(""));
-            lines.push(Line::from(Span::styled("First row:", THEME.text_dim)));
-            for line in preview.lines().take(20) {
-                lines.push(Line::from(Span::styled(line.to_string(), THEME.text_dim)));
+            lines.push(Line::from(Span::styled("First row:", theme().text_dim)));
+            for line in preview.lines().take(16) {
+                lines.push(Line::from(Span::styled(line.to_string(), theme().text_dim)));
             }
         }
+        lines.push(Line::from(""));
+        lines.push(Line::from(vec![
+            Span::styled("Ops: ", theme().kv_key),
+            Span::styled(
+                "p preview  f filter  s split  t template  F formats  c convert",
+                theme().footer_key,
+            ),
+        ]));
 
         Paragraph::new(lines)
             .wrap(Wrap { trim: false })

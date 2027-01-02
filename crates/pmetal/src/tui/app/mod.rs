@@ -10,6 +10,8 @@ mod modals;
 mod runs;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_sota;
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -21,11 +23,13 @@ use ratatui::widgets::{Paragraph, Widget};
 use crate::tui::event::{AppMsg, Event, EventHandler};
 use crate::tui::jobs::JobHub;
 use crate::tui::modal::Modal;
+use crate::tui::mouse::{HitRegistry, SplitRatios, with_hits};
 use crate::tui::tabs::{
-    DashboardTab, DatasetsTab, DeviceTab, InferenceTab, JobsTab, ModelsTab, Tab,
+    ClusterTab, DashboardTab, DatasetsTab, DeviceTab, InferenceTab, JobsTab, ModelsTab,
+    PluginsTab, Tab,
 };
 use crate::tui::terminal::{TerminalSession, guard_jobs};
-use crate::tui::theme::THEME;
+use crate::tui::theme::{ColorDepth, Theme, ThemeId, load_saved_theme_id, theme, with_theme};
 use crate::tui::widgets::{Footer, Header};
 
 pub use forms::Forms;
@@ -100,6 +104,8 @@ pub(crate) enum Pending {
     ConvertDataset,
     /// Editing the chat session system prompt.
     EditSystemPrompt,
+    /// Editing a text-modal setting in the Inference sidebar.
+    EditChatSetting(crate::tui::tabs::InferenceSetting),
     /// Changing the learning rate of the job writing to this directory.
     SetLearningRate(PathBuf),
     /// "Quit and stop the running jobs?"
@@ -122,7 +128,20 @@ pub struct App {
     pub(crate) datasets: DatasetsTab,
     pub(crate) inference: InferenceTab,
     pub(crate) jobs: JobsTab,
+    pub(crate) cluster: ClusterTab,
+    pub(crate) plugins: PluginsTab,
     pub(crate) forms: Forms,
+
+    /// Live theme state.
+    pub(crate) theme_id: ThemeId,
+    pub(crate) theme_depth: ColorDepth,
+    pub(crate) persist_theme: bool,
+    /// Frame-published mouse hit-testing registry + drag state.
+    pub(crate) hits: HitRegistry,
+    /// User-adjustable split ratios (updated by divider drag).
+    pub(crate) splits: SplitRatios,
+    /// Last rendered content rect (used for divider drag geometry).
+    pub(crate) content_area: Rect,
 
     /// Modal dialog stack (topmost is rendered last / receives keys first).
     pub(crate) modal_stack: Vec<Modal>,
@@ -180,7 +199,7 @@ pub(crate) struct ScanSeq {
 impl App {
     /// An app for this machine (hardware info is queried off-thread so startup stays non-blocking).
     pub fn new(metrics_file: Option<PathBuf>, start_tab: Tab) -> Self {
-        Self::with_environment(Environment {
+        let mut app = Self::with_environment(Environment {
             device: None,
             device_spec: None,
             installed_memory: pmetal_runtime::memory::get_system_memory().unwrap_or(0),
@@ -188,7 +207,10 @@ impl App {
             metrics_file,
             start_tab,
             scan_roots: None,
-        })
+        });
+        app.theme_id = load_saved_theme_id();
+        app.persist_theme = true;
+        app
     }
 
     /// An app for the machine `env` describes.
@@ -220,7 +242,15 @@ impl App {
             datasets,
             inference: InferenceTab::new(),
             jobs: JobsTab::new(),
+            cluster: ClusterTab::new(),
+            plugins: PluginsTab::new(),
             forms: Forms::new(),
+            theme_id: ThemeId::default(),
+            theme_depth: ColorDepth::detect(),
+            persist_theme: false,
+            hits: HitRegistry::new(),
+            splits: SplitRatios::default(),
+            content_area: Rect::default(),
             modal_stack: Vec::new(),
             pending: None,
             pending_backup: Vec::new(),
@@ -446,86 +476,125 @@ pub(crate) fn history_seq(s: &mut ScanSeq) -> &mut u64 {
 }
 
 impl App {
-    /// Draw the full UI to a frame.
+    /// Draw the full UI to a frame under the active (or live-previewed) theme
+    /// while publishing mouse hit-target rectangles.
     pub(crate) fn draw(&mut self, frame: &mut ratatui::Frame<'_>) {
+        let active_id = self
+            .modal_stack
+            .last()
+            .and_then(Modal::preview_theme)
+            .unwrap_or(self.theme_id);
+        let active_theme = Theme::for_id(active_id, self.theme_depth);
         let area = frame.area();
         let buf = frame.buffer_mut();
-        buf.set_style(area, THEME.root);
+        let mut hits = std::mem::take(&mut self.hits);
+        with_theme(active_theme, || {
+            with_hits(&mut hits, || {
+                let t = theme();
+                buf.set_style(area, t.root);
 
-        if area.width < MIN_SIZE.0 || area.height < MIN_SIZE.1 {
-            let message = format!(
-                "Terminal too small: {}x{} (need {}x{})",
-                area.width, area.height, MIN_SIZE.0, MIN_SIZE.1
-            );
-            let y = area.y + area.height / 2;
-            if area.height > 0 {
-                Paragraph::new(Line::from(Span::styled(message, THEME.text_warning)))
-                    .centered()
-                    .render(Rect::new(area.x, y, area.width, 1), buf);
-            }
-            return;
-        }
-
-        // Layout: header (2) | content (fill) | footer (1)
-        let [header_area, content_area, footer_area] = Layout::vertical([
-            Constraint::Length(2),
-            Constraint::Fill(1),
-            Constraint::Length(1),
-        ])
-        .areas(area);
-        self.header_width = header_area.width;
-
-        Header {
-            active_tab: self.active_tab,
-            tabs: Tab::ALL,
-        }
-        .render(header_area, buf);
-
-        let telemetry = self.dashboard.telemetry();
-        match self.active_tab {
-            Tab::Dashboard => self.dashboard.render(content_area, buf),
-            Tab::Device => (&self.device).render(content_area, buf),
-            Tab::Models => (&mut self.models).render(content_area, buf),
-            Tab::Datasets => (&mut self.datasets).render(content_area, buf),
-            Tab::Inference => (&mut self.inference).render(content_area, buf),
-            Tab::Jobs => (&mut self.jobs).render(content_area, buf),
-            form => {
-                if let Some(feat) = form.feature_requirement() {
-                    let [banner, body] =
-                        Layout::vertical([Constraint::Length(1), Constraint::Fill(1)])
-                            .areas(content_area);
-                    Paragraph::new(Line::from(Span::styled(
-                        format!(
-                            " Feature disabled in this build — rebuild with --features {feat} "
-                        ),
-                        THEME.text_warning,
-                    )))
-                    .render(banner, buf);
-                    if let Some(tab) = self.forms.get_mut(form) {
-                        tab.render(body, buf, &telemetry);
+                if area.width < MIN_SIZE.0 || area.height < MIN_SIZE.1 {
+                    let message = format!(
+                        "Terminal too small: {}x{} (need {}x{})",
+                        area.width, area.height, MIN_SIZE.0, MIN_SIZE.1
+                    );
+                    let y = area.y + area.height / 2;
+                    if area.height > 0 {
+                        Paragraph::new(Line::from(Span::styled(message, t.text_warning)))
+                            .centered()
+                            .render(Rect::new(area.x, y, area.width, 1), buf);
                     }
-                } else if let Some(tab) = self.forms.get_mut(form) {
-                    tab.render(content_area, buf, &telemetry);
+                    return;
                 }
-            }
-        }
 
-        Footer {
-            tab: self.active_tab,
-            active_jobs: self.running_jobs(),
-            notice: self.notice.as_ref().map(|(text, _)| text.clone()),
-        }
-        .render(footer_area, buf);
+                // Layout: header (2) | content (fill) | footer (1)
+                let [header_area, content_area, footer_area] = Layout::vertical([
+                    Constraint::Length(2),
+                    Constraint::Fill(1),
+                    Constraint::Length(1),
+                ])
+                .areas(area);
+                self.header_width = header_area.width;
+                self.content_area = content_area;
 
-        if self.stopping {
-            let stopping = Modal::progress(
-                "Stopping",
-                "Stopping the jobs that are running before the interface closes...",
-            );
-            let mut stopping = stopping;
-            stopping.render(area, buf);
-        } else if let Some(modal) = self.modal_stack.last_mut() {
-            modal.render(area, buf);
-        }
+                let active_jobs = self.running_jobs();
+                Header {
+                    active_tab: self.active_tab,
+                    active_jobs,
+                }
+                .render(header_area, buf);
+
+                let telemetry = self.dashboard.telemetry();
+                match self.active_tab {
+                    Tab::Dashboard => self.dashboard.render(content_area, buf),
+                    Tab::Device => (&self.device).render(content_area, buf),
+                    Tab::Models => {
+                        self.models
+                            .render_with_split(content_area, buf, self.splits.models);
+                    }
+                    Tab::Datasets => {
+                        self.datasets
+                            .render_with_split(content_area, buf, self.splits.datasets);
+                    }
+                    Tab::Inference => {
+                        self.inference.render_with_sidebar_width(
+                            content_area,
+                            buf,
+                            self.splits.chat_sidebar,
+                        );
+                    }
+                    Tab::Jobs => {
+                        self.jobs
+                            .render_with_split(content_area, buf, self.splits.jobs);
+                    }
+                    Tab::Cluster => {
+                        self.cluster.render_with_host(
+                            content_area,
+                            buf,
+                            self.device.memory.total_bytes,
+                            self.device.device.is_some(),
+                        );
+                    }
+                    Tab::Plugins => (&self.plugins).render(content_area, buf),
+                    form => {
+                        if let Some(feat) = form.feature_requirement() {
+                            let [banner, body] =
+                                Layout::vertical([Constraint::Length(1), Constraint::Fill(1)])
+                                    .areas(content_area);
+                            Paragraph::new(Line::from(Span::styled(
+                                format!(
+                                    " Feature disabled in this build — rebuild with --features {feat} "
+                                ),
+                                t.text_warning,
+                            )))
+                            .render(banner, buf);
+                            if let Some(tab) = self.forms.get_mut(form) {
+                                tab.render(body, buf, &telemetry);
+                            }
+                        } else if let Some(tab) = self.forms.get_mut(form) {
+                            tab.render(content_area, buf, &telemetry);
+                        }
+                    }
+                }
+
+                Footer {
+                    tab: self.active_tab,
+                    active_jobs,
+                    notice: self.notice.as_ref().map(|(text, _)| text.clone()),
+                }
+                .render(footer_area, buf);
+
+                if self.stopping {
+                    let mut stopping = Modal::progress(
+                        "Stopping",
+                        "Stopping the jobs that are running before the interface closes...",
+                    );
+                    stopping.render(area, buf);
+                } else if let Some(modal) = self.modal_stack.last_mut() {
+                    modal.render(area, buf);
+                }
+            });
+        });
+        self.hits = hits;
     }
 }

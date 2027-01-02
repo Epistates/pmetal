@@ -220,20 +220,17 @@ async fn the_tab_palette_jumps_to_any_tab() {
 #[tokio::test]
 async fn a_click_on_the_tab_bar_switches_tabs() {
     let mut app = App::with_environment(environment("pmetal".into()));
-    screen(&mut app, 200, 40); // draws once: the header's width is learned
-    let slots = crate::tui::widgets::tab_slots(
-        200 - crate::tui::widgets::LOGO_WIDTH,
-        Tab::ALL,
-        Tab::Device,
-    );
+    screen(&mut app, 200, 40);
+    let cat_tabs = crate::tui::tabs::TabCategory::Workspace.tabs();
+    let slots = crate::tui::widgets::tab_slots(198, &cat_tabs, Tab::Device);
     let (tab, from, _) = *slots
         .iter()
         .find(|(t, _, _)| *t != Tab::Device)
         .expect("at least one other visible tab");
     app.handle_event(Event::Mouse(MouseEvent {
         kind: MouseEventKind::Down(MouseButton::Left),
-        column: crate::tui::widgets::LOGO_WIDTH + from + 1,
-        row: 0,
+        column: 1 + from + 1,
+        row: 1,
         modifiers: KeyModifiers::NONE,
     }));
     assert_eq!(app.active_tab, tab);
@@ -913,7 +910,7 @@ async fn the_active_tab_stays_visible_on_a_narrow_terminal() {
     let mut app = App::with_environment(environment("pmetal".into()));
     app.switch_tab(Tab::Eval);
     let text = screen(&mut app, 70, 20);
-    assert!(text.lines().next().unwrap().contains("Eval"), "{text}");
+    assert!(text.lines().nth(1).unwrap().contains("Eval"), "{text}");
 }
 
 #[tokio::test]
@@ -1029,11 +1026,12 @@ fn fingerprint(app: &App) -> String {
         .map(|f| {
             let panel = f.panel();
             format!(
-                "{:?}/{}/{}/{}",
+                "{:?}/{}/{}/{}/{}",
                 panel
                     .form
                     .current()
                     .map(|c| (&c.label, &c.value, c.editing)),
+                panel.form.filtering,
                 panel.log.is_following(),
                 panel.is_running(),
                 panel
@@ -1046,8 +1044,9 @@ fn fingerprint(app: &App) -> String {
         })
         .unwrap_or_default();
     format!(
-        "{:?}|{}|{:?}|{}|{:?}|{}|{}|{:?}|{}|{:?}|{}|{}|{:?}|{:?}|{}|{}|{}|{:?}|{:?}|{}|{}|{:?}|{form}",
+        "{:?}|{:?}|{}|{:?}|{}|{:?}|{}|{}|{:?}|{}|{:?}|{}|{}|{:?}|{:?}|{}|{}|{}|{:?}|{:?}|{}|{}|{}|{:?}|{}|{form}",
         app.active_tab,
+        app.theme_id,
         app.modal_stack.len(),
         app.notice.as_ref().map(|(t, _)| t),
         app.should_quit,
@@ -1068,7 +1067,9 @@ fn fingerprint(app: &App) -> String {
         app.jobs.live.first().map(|j| j.log.is_following()),
         app.dashboard.step_count(),
         app.inference.scroll_position(),
+        app.datasets.op_form.is_some(),
         app.scan_seq,
+        app.cluster.rdma.detail,
     )
 }
 
@@ -1157,12 +1158,26 @@ async fn every_key_the_tables_document_does_something() {
             .chain(crate::tui::keys::GLOBAL.iter())
             // Quitting and stopping are checked where they have something to stop.
             .filter(|b| !matches!(b.keys, "Ctrl+C" | "q" | "Esc"))
-            .filter(|b| !(tab == Tab::Inference && b.keys == "?"))
+            .filter(|b| !(tab == Tab::Inference && matches!(b.keys, "?" | "T" | "[ / ]")))
             .collect::<Vec<_>>();
         for binding in bindings {
             if COVERED_ELSEWHERE
                 .iter()
                 .any(|(t, k, _)| *t == tab && *k == binding.keys)
+            {
+                continue;
+            }
+            // Moving between fields requires at least two visible fields (e.g. BenchGen has only Model).
+            if binding.keys == "j / k"
+                && let Some(form) = app.forms.get(tab)
+                && form
+                    .panel()
+                    .form
+                    .visibility_mask()
+                    .iter()
+                    .filter(|&&v| v)
+                    .count()
+                    <= 1
             {
                 continue;
             }
@@ -1172,7 +1187,7 @@ async fn every_key_the_tables_document_does_something() {
                 let Some(form) = app.forms.get_mut(tab) else {
                     continue;
                 };
-                let mask = form.panel().form.mask();
+                let mask = form.panel().form.visibility_mask();
                 let Some(label) = form
                     .panel()
                     .form
@@ -1192,6 +1207,9 @@ async fn every_key_the_tables_document_does_something() {
                                 | Tab::PackExperts
                                 | Tab::Vocode
                                 | Tab::Speak
+                                | Tab::Bench
+                                | Tab::BenchGen
+                                | Tab::ClusterUp
                         ),
                         "{tab} has no visible option to cycle"
                     );
@@ -1225,8 +1243,10 @@ async fn every_key_the_tables_document_does_something() {
                 app.switch_tab(from);
                 app.should_quit = false;
                 app.models.searching = false;
+                app.datasets.close_op();
                 if let Some(form) = app.forms.get_mut(tab) {
                     form.panel_mut().form.cancel_edit();
+                    form.panel_mut().form.clear_filter();
                 }
             }
         }

@@ -8,20 +8,17 @@
 //! same spec the CLI, the MCP server and the desktop app build their jobs
 //! from: its fields, defaults, ranges and the command it launches are the
 //! spec's. Jobs run as child processes under `pmetal-supervisor`.
-//!
-//! # Usage
-//!
-//! ```bash
-//! pmetal tui
-//! pmetal tui --metrics-file training_metrics.jsonl
-//! pmetal dashboard --metrics-file training_metrics.jsonl
-//! ```
 
 mod app;
+mod color;
 mod event;
 mod jobs;
 mod keys;
 mod modal;
+mod modal_extras;
+pub mod mouse;
+mod palette;
+pub mod palettes;
 pub mod tabs;
 pub mod terminal;
 pub mod theme;
