@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-get-serve-metrics"
+description = "Enables the get_serve_metrics command without any pre-configured scope."
+commands.allow = ["get_serve_metrics"]
+
+[[permission]]
+identifier = "deny-get-serve-metrics"
+description = "Denies the get_serve_metrics command without any pre-configured scope."
+commands.deny = ["get_serve_metrics"]

@@ -237,6 +237,12 @@
           "markdownDescription": "Enables the forget_job command without any pre-configured scope."
         },
         {
+          "description": "Enables the get_cluster_rdma command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-get-cluster-rdma",
+          "markdownDescription": "Enables the get_cluster_rdma command without any pre-configured scope."
+        },
+        {
           "description": "Enables the get_cluster_status command without any pre-configured scope.",
           "type": "string",
           "const": "allow-get-cluster-status",
@@ -247,6 +253,12 @@
           "type": "string",
           "const": "allow-get-config",
           "markdownDescription": "Enables the get_config command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the get_mcp_client_snippet command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-get-mcp-client-snippet",
+          "markdownDescription": "Enables the get_mcp_client_snippet command without any pre-configured scope."
         },
         {
           "description": "Enables the get_model_defaults command without any pre-configured scope.",
@@ -271,6 +283,12 @@
           "type": "string",
           "const": "allow-get-model-profile",
           "markdownDescription": "Enables the get_model_profile command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the get_serve_metrics command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-get-serve-metrics",
+          "markdownDescription": "Enables the get_serve_metrics command without any pre-configured scope."
         },
         {
           "description": "Enables the get_system_info command without any pre-configured scope.",
@@ -321,6 +339,12 @@
           "markdownDescription": "Enables the list_job_forms command without any pre-configured scope."
         },
         {
+          "description": "Enables the list_job_recipes command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-list-job-recipes",
+          "markdownDescription": "Enables the list_job_recipes command without any pre-configured scope."
+        },
+        {
           "description": "Enables the list_jobs command without any pre-configured scope.",
           "type": "string",
           "const": "allow-list-jobs",
@@ -369,6 +393,12 @@
           "markdownDescription": "Enables the pick_file command without any pre-configured scope."
         },
         {
+          "description": "Enables the plan_cluster_shards command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-plan-cluster-shards",
+          "markdownDescription": "Enables the plan_cluster_shards command without any pre-configured scope."
+        },
+        {
           "description": "Enables the preview_cluster_placement command without any pre-configured scope.",
           "type": "string",
           "const": "allow-preview-cluster-placement",
@@ -415,6 +445,12 @@
           "type": "string",
           "const": "allow-run-dataset-tool",
           "markdownDescription": "Enables the run_dataset_tool command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the run_doctor command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-run-doctor",
+          "markdownDescription": "Enables the run_doctor command without any pre-configured scope."
         },
         {
           "description": "Enables the run_sandboxed_tool command without any pre-configured scope.",
@@ -549,6 +585,12 @@
           "markdownDescription": "Denies the forget_job command without any pre-configured scope."
         },
         {
+          "description": "Denies the get_cluster_rdma command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-get-cluster-rdma",
+          "markdownDescription": "Denies the get_cluster_rdma command without any pre-configured scope."
+        },
+        {
           "description": "Denies the get_cluster_status command without any pre-configured scope.",
           "type": "string",
           "const": "deny-get-cluster-status",
@@ -559,6 +601,12 @@
           "type": "string",
           "const": "deny-get-config",
           "markdownDescription": "Denies the get_config command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the get_mcp_client_snippet command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-get-mcp-client-snippet",
+          "markdownDescription": "Denies the get_mcp_client_snippet command without any pre-configured scope."
         },
         {
           "description": "Denies the get_model_defaults command without any pre-configured scope.",
@@ -583,6 +631,12 @@
           "type": "string",
           "const": "deny-get-model-profile",
           "markdownDescription": "Denies the get_model_profile command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the get_serve_metrics command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-get-serve-metrics",
+          "markdownDescription": "Denies the get_serve_metrics command without any pre-configured scope."
         },
         {
           "description": "Denies the get_system_info command without any pre-configured scope.",
@@ -633,6 +687,12 @@
           "markdownDescription": "Denies the list_job_forms command without any pre-configured scope."
         },
         {
+          "description": "Denies the list_job_recipes command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-list-job-recipes",
+          "markdownDescription": "Denies the list_job_recipes command without any pre-configured scope."
+        },
+        {
           "description": "Denies the list_jobs command without any pre-configured scope.",
           "type": "string",
           "const": "deny-list-jobs",
@@ -681,6 +741,12 @@
           "markdownDescription": "Denies the pick_file command without any pre-configured scope."
         },
         {
+          "description": "Denies the plan_cluster_shards command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-plan-cluster-shards",
+          "markdownDescription": "Denies the plan_cluster_shards command without any pre-configured scope."
+        },
+        {
           "description": "Denies the preview_cluster_placement command without any pre-configured scope.",
           "type": "string",
           "const": "deny-preview-cluster-placement",
@@ -727,6 +793,12 @@
           "type": "string",
           "const": "deny-run-dataset-tool",
           "markdownDescription": "Denies the run_dataset_tool command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the run_doctor command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-run-doctor",
+          "markdownDescription": "Denies the run_doctor command without any pre-configured scope."
         },
         {
           "description": "Denies the run_sandboxed_tool command without any pre-configured scope.",

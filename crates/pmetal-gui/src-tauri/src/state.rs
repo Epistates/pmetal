@@ -413,14 +413,8 @@ impl AppState {
         located: std::result::Result<(PathBuf, pmetal_supervisor::BinarySource), String>,
         downloads: Downloads,
     ) -> Self {
-        let (settings, report) = settings::load(&paths.settings, &token);
+        let (settings, report) = settings::load(&paths.settings);
         let mut notes = Vec::new();
-        if let Some(error) = report.token_migration_error {
-            notes.push(format!(
-                "Your Hugging Face token could not be moved to the keychain: {error} \
-                 It is still in the old settings file; open Settings and save it again."
-            ));
-        }
         if let Some(aside) = report.set_aside {
             notes.push(format!(
                 "The settings file could not be read, so the defaults are in use. \
@@ -581,10 +575,6 @@ impl AppState {
             .await
             .map_err(|e| AppError::new(e.to_string()))??;
         *self.token_set_cache.write().await = Some(true);
-        // A token saved here supersedes one that failed to migrate.
-        if let Ok(mut notes) = self.notes.lock() {
-            notes.retain(|n| !n.contains("Hugging Face token"));
-        }
         Ok(self.config().await)
     }
 

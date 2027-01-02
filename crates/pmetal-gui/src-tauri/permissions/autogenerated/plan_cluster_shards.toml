@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-plan-cluster-shards"
+description = "Enables the plan_cluster_shards command without any pre-configured scope."
+commands.allow = ["plan_cluster_shards"]
+
+[[permission]]
+identifier = "deny-plan-cluster-shards"
+description = "Denies the plan_cluster_shards command without any pre-configured scope."
+commands.deny = ["plan_cluster_shards"]
