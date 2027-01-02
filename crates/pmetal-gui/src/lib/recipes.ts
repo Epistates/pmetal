@@ -67,10 +67,30 @@ const TRAIN_RECIPES: readonly TrainingRecipe<'train'>[] = [
     },
   },
   {
+    id: 'layer-streamed-lora',
+    label: 'Layer-Streamed LoRA',
+    badge: 'Low RAM',
+    summary: 'Streams frozen decoder layers from safetensors with Cut Cross-Entropy and 8-bit AdamW.',
+    tags: ['lora', 'streaming', 'low-memory'],
+    values: {
+      stream_layers: 'true',
+      cut_cross_entropy: 'true',
+      no_gradient_checkpointing: 'false',
+      quantization: 'none',
+      optimizer: 'adamw_8bit',
+      lora_r: '16',
+      lora_alpha: '32',
+      batch_size: '1',
+      gradient_accumulation_steps: '4',
+      full_finetune: 'false',
+    },
+  },
+  {
     id: 'full-finetune',
     label: 'Full Fine-Tune',
     badge: 'Max Capacity',
     summary: 'Updates all weights directly with Cut Cross-Entropy and gradient checkpointing.',
+    visible_when: 'model.full_finetune',
     values: {
       full_finetune: 'true',
       cut_cross_entropy: 'true',
@@ -166,6 +186,52 @@ const PREFERENCE_RECIPES: readonly TrainingRecipe<'preference'>[] = [
   },
 ];
 
+const SERVE_RECIPES: readonly TrainingRecipe<'serve'>[] = [
+  {
+    id: 'production-prefix-cached',
+    label: 'Production Prefix-Cached',
+    badge: 'Recommended',
+    summary: 'Bounded GPU prefix cache tuned for repeated system prompts and multi-turn chat.',
+    tags: ['serve', 'prefix-cache', 'production'],
+    values: {
+      continuous_batch: 'false',
+      prefix_cache_entries: '256',
+      prefix_cache_mb: '4096',
+      max_concurrent: '16',
+      request_timeout: '1800',
+    },
+  },
+  {
+    id: 'continuous-batching',
+    label: 'Continuous Batching',
+    badge: 'Throughput',
+    summary: 'Paged slot scheduling for high-concurrency multi-client serving.',
+    tags: ['serve', 'batching', 'throughput'],
+    values: {
+      continuous_batch: 'true',
+      cb_max_slots: '8',
+      cb_max_queue_depth: '256',
+      cb_block_size: '32',
+      max_concurrent: '32',
+    },
+  },
+  {
+    id: 'moe-ssd-offload',
+    label: 'MoE SSD Offload',
+    badge: 'Low VRAM',
+    summary: 'Automatic layer residency with SLRU expert caching and async SSD prefetching.',
+    tags: ['serve', 'moe', 'low-memory'],
+    visible_when: 'model.moe',
+    values: {
+      auto_layers: 'true',
+      expert_prefetch: 'auto',
+      expert_cache_policy: 'slru',
+      no_kv_quant: 'false',
+      cache_limit: '256',
+    },
+  },
+];
+
 export function recipesFor<K extends JobKey>(kind: K): readonly TrainingRecipe<K>[] {
   switch (kind) {
     case 'train':
@@ -174,6 +240,8 @@ export function recipesFor<K extends JobKey>(kind: K): readonly TrainingRecipe<K
       return GRPO_RECIPES as readonly TrainingRecipe<K>[];
     case 'preference':
       return PREFERENCE_RECIPES as readonly TrainingRecipe<K>[];
+    case 'serve':
+      return SERVE_RECIPES as readonly TrainingRecipe<K>[];
     default:
       return [];
   }

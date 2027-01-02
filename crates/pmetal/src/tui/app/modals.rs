@@ -251,6 +251,18 @@ impl App {
                     self.confirm_fuse(&model, id);
                 }
             }
+            Some(Pending::ClusterPreviewModel) => {
+                let target = self
+                    .models
+                    .find(&id)
+                    .map(|m| m.path.display().to_string())
+                    .unwrap_or_else(|| id.clone());
+                let short = crate::tui::tabs::model_short_name(&id);
+                self.run_cluster_report(
+                    vec!["preview".into(), "--model".into(), target],
+                    &format!("Cluster Preview ({short})"),
+                );
+            }
             _ => {}
         }
     }

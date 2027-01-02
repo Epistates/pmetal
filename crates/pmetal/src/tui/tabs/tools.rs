@@ -8,9 +8,9 @@
 
 use pmetal_core::jobs::{
     BenchCorpusSpec, BenchGdnSpec, BenchGenSpec, BenchWorkloadSpec, ClusterUpSpec, ComposeSpec,
-    DecideSpec, DflashSpec, EvalSpec, FuseSpec, ImageSpec, ImatrixSpec, MergeSpec, PackExpertsSpec,
-    QuantizeSpec, SpeakSpec, TokenizeSpec, TranscribeSpec, UploadSpec, UpscaleSpec, VerifySpec,
-    VideoSpec, VocodeSpec,
+    DecideSpec, DflashSpec, EvalSpec, FuseSpec, ImageSpec, ImatrixSpec, MergeSpec,
+    OllamaModelfileSpec, PackExpertsSpec, QuantizeSpec, SpeakSpec, TokenizeSpec, TranscribeSpec,
+    UploadSpec, UpscaleSpec, VerifySpec, VideoSpec, VocodeSpec,
 };
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -49,6 +49,7 @@ enum Tool {
     BenchGdn,
     Verify,
     Upload,
+    OllamaModelfile,
     ClusterUp,
 }
 
@@ -171,6 +172,10 @@ impl ToolTab {
         Self::build::<UploadSpec>("Upload", Tool::Upload)
     }
 
+    pub fn ollama_modelfile() -> Self {
+        Self::build::<OllamaModelfileSpec>("Modelfile", Tool::OllamaModelfile)
+    }
+
     pub fn cluster_up() -> Self {
         Self::build::<ClusterUpSpec>("Cluster Up", Tool::ClusterUp)
     }
@@ -252,6 +257,7 @@ impl ToolTab {
             | Tool::BenchGdn
             | Tool::Verify
             | Tool::Upload
+            | Tool::OllamaModelfile
             | Tool::ClusterUp => {
                 if matches!(self.panel.run, RunState::Completed { .. }) {
                     // The commands print their result as the last lines.

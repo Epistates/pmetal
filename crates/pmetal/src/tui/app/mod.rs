@@ -108,6 +108,8 @@ pub(crate) enum Pending {
     EditChatSetting(crate::tui::tabs::InferenceSetting),
     /// Changing the learning rate of the job writing to this directory.
     SetLearningRate(PathBuf),
+    /// Choosing a local model to run `pmetal cluster preview` against.
+    ClusterPreviewModel,
     /// "Quit and stop the running jobs?"
     Quit,
 }

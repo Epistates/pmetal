@@ -77,7 +77,7 @@
     } else if (e.key === 'ArrowUp') {
       e.preventDefault();
       activeIdx = filtered.length > 0 ? (activeIdx - 1 + filtered.length) % filtered.length : 0;
-    } else if (e.key === 'Enter' && filtered[activeIdx] && filterText.trim()) {
+    } else if (e.key === 'Enter' && filtered[activeIdx]) {
       e.preventDefault();
       commit(filtered[activeIdx].reference);
     }

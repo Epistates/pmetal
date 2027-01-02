@@ -32,7 +32,7 @@
 
   const parsedChecks = $derived.by(() => {
     const raw = report?.checks;
-    if (!raw) return [] as Array<{ name: string; status: string; detail: string }>;
+    if (!raw) return [] as Array<{ name: string; status: string; detail: string; fix: string }>;
     if (Array.isArray(raw)) {
       return raw.map((item, i) => {
         const obj = (item && typeof item === 'object' ? item : {}) as Record<string, unknown>;
@@ -40,6 +40,7 @@
           name: String(obj.name ?? obj.check ?? obj.id ?? `Check ${i + 1}`),
           status: String(obj.status ?? (obj.ok === false ? 'fail' : obj.ok === true ? 'ok' : 'info')),
           detail: String(obj.message ?? obj.detail ?? obj.value ?? ''),
+          fix: typeof obj.fix === 'string' ? obj.fix : '',
         };
       });
     }
@@ -51,9 +52,10 @@
             name: k.replace(/_/g, ' '),
             status: String(o.status ?? (o.ok === false ? 'fail' : o.ok === true ? 'ok' : 'info')),
             detail: String(o.message ?? o.detail ?? o.value ?? ''),
+            fix: typeof o.fix === 'string' ? o.fix : '',
           };
         }
-        return { name: k.replace(/_/g, ' '), status: v === false ? 'fail' : 'ok', detail: String(v) };
+        return { name: k.replace(/_/g, ' '), status: v === false ? 'fail' : 'ok', detail: String(v), fix: '' };
       });
     }
     return [];
@@ -97,6 +99,9 @@
               <p class="text-xs font-semibold capitalize text-[var(--ink-primary)]">{check.name}</p>
               {#if check.detail}
                 <p class="text-[11.5px] text-surface-500 mt-0.5 break-words">{check.detail}</p>
+              {/if}
+              {#if check.fix}
+                <p class="text-[11px] font-mono text-[var(--teal-soft-ink)] mt-1 break-words">Fix: {check.fix}</p>
               {/if}
             </div>
             <span class="{badgeFor(check.status)} uppercase text-[10px] shrink-0">{check.status}</span>

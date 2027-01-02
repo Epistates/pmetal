@@ -449,7 +449,7 @@
         <dl class="space-y-1">
           {#if job.result.output_path}<div class="flex gap-2"><dt class="text-surface-500">Saved to</dt><dd class="break-all">{job.result.output_path}</dd></div>{/if}
           {#if job.result.final_loss !== null}<div class="flex gap-2"><dt class="text-surface-500">Final loss</dt><dd>{formatMetric(job.result.final_loss)}</dd></div>{/if}
-          {#each Object.entries(job.result.extra) as [key, value]}
+          {#each Object.entries(job.result.extra ?? {}) as [key, value]}
             <div class="flex gap-2"><dt class="text-surface-500">{key}</dt><dd class="break-all">{value}</dd></div>
           {/each}
         </dl>

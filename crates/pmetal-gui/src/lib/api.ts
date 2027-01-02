@@ -715,6 +715,9 @@ export interface DatasetToolRequest {
   columns?: string | null;
   pattern?: string | null;
   template?: string | null;
+  system?: string | null;
+  add_generation_prompt?: boolean | null;
+  mask_prompt?: boolean | null;
   min_tokens?: number | null;
   max_tokens?: number | null;
   count?: number | null;
@@ -823,12 +826,14 @@ export const probeLocalServe = (args: {
   path: string;
   method?: 'GET' | 'POST';
   body?: string | null;
+  apiKey?: string | null;
 }) =>
   invoke<LocalServeResponse>('probe_local_serve', {
     port: args.port,
     path: args.path,
     method: args.method ?? null,
     body: args.body ?? null,
+    apiKey: args.apiKey?.trim() || null,
   });
 export const stopChat = (sessionId?: string) =>
   invoke<void>('stop_chat', { sessionId: sessionId ?? null });

@@ -1,6 +1,6 @@
 //! Every tab that runs a job from a form, reached through one trait.
 
-use crate::tui::tabs::{BenchTab, FormTab, OllamaTab, ServeTab, Tab, ToolTab, TrainerTab};
+use crate::tui::tabs::{BenchTab, FormTab, ServeTab, Tab, ToolTab, TrainerTab};
 
 /// The form tabs. Held apart from the rest of the app so drawing one can
 /// borrow the dashboard's data at the same time.
@@ -41,7 +41,7 @@ pub struct Forms {
     pub bench_gen: ToolTab,
     pub bench_gdn: ToolTab,
     pub eval: ToolTab,
-    pub ollama: OllamaTab,
+    pub ollama: ToolTab,
     pub cluster_up: ToolTab,
 }
 
@@ -84,7 +84,7 @@ impl Forms {
             bench_gen: ToolTab::bench_gen(),
             bench_gdn: ToolTab::bench_gdn(),
             eval: ToolTab::eval(),
-            ollama: OllamaTab::new(),
+            ollama: ToolTab::ollama_modelfile(),
             cluster_up: ToolTab::cluster_up(),
         }
     }

@@ -415,7 +415,22 @@ impl App {
                 );
             }
             KeyCode::Char('p') => {
-                self.run_cluster_report(vec!["preview".into()], "Cluster Preview");
+                let entries = self.model_picker_entries(|m| !m.is_adapter());
+                if entries.is_empty() {
+                    self.run_cluster_report(
+                        vec![
+                            "preview".into(),
+                            "--layers".into(),
+                            "32".into(),
+                            "--weight-gb".into(),
+                            "16".into(),
+                        ],
+                        "Cluster Preview (32L · 16 GiB ref)",
+                    );
+                } else {
+                    self.pending = Some(Pending::ClusterPreviewModel);
+                    self.modal_stack.push(Modal::model_picker(entries));
+                }
             }
             KeyCode::Char('u') => self.switch_tab(Tab::ClusterUp),
             KeyCode::PageDown | KeyCode::Char('j') => self.cluster.scroll_down(3),

@@ -36,15 +36,6 @@
 <div class="space-y-6">
   <!-- Editorial Hero -->
   <section class="hero">
-    <svg class="hero-contour" viewBox="0 0 560 220" preserveAspectRatio="none" fill="none" aria-hidden="true">
-      {#each Array(24) as _, i}
-        <path
-          d={`M0 ${185 + i * 2} C150 ${172 - i * 5} 230 ${-70 + i * 9} 360 ${72 + i * 4} S500 ${110 - i * 5} 590 ${28 - i * 3}`}
-          stroke="currentColor"
-          stroke-width="1"
-        />
-      {/each}
-    </svg>
     <div class="relative flex flex-wrap items-start justify-between gap-4">
       <div class="space-y-2 max-w-2xl">
         <p class="hero-eyebrow">
@@ -228,16 +219,6 @@
     background: linear-gradient(125deg, var(--paper-card) 0%, color-mix(in srgb, var(--teal-soft) 55%, var(--paper-card)) 100%);
     border: 1px solid var(--paper-border);
     box-shadow: var(--shadow-card);
-  }
-  .hero-contour {
-    position: absolute;
-    right: -2%;
-    top: 0;
-    width: 58%;
-    height: 100%;
-    color: color-mix(in srgb, var(--teal-solid) 24%, transparent);
-    mask-image: linear-gradient(to right, transparent, black 35%);
-    pointer-events: none;
   }
   .hero-eyebrow {
     font-size: 11px;

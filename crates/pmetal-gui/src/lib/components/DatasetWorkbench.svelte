@@ -21,6 +21,9 @@
   let toolLimit = $state(10);
   let toolCount = $state(25);
   let toolTemplate = $state('');
+  let toolSystem = $state('');
+  let toolAddGenPrompt = $state(false);
+  let toolMaskPrompt = $state(false);
   let toolColumns = $state('');
   let toolPattern = $state('');
   let toolMinTokens = $state<number | null>(null);
@@ -116,6 +119,9 @@
         limit: toolAction === 'preview' ? toolLimit : null,
         count: toolAction === 'sample' ? toolCount : null,
         template: toolAction === 'template' && toolTemplate.trim() ? toolTemplate.trim() : null,
+        system: toolAction === 'template' && toolSystem.trim() ? toolSystem.trim() : null,
+        add_generation_prompt: toolAction === 'template' ? toolAddGenPrompt : null,
+        mask_prompt: toolAction === 'template' ? toolMaskPrompt : null,
         columns: toolAction === 'convert' && toolColumns.trim() ? toolColumns.trim() : null,
         pattern: toolAction === 'filter' && toolPattern.trim() ? toolPattern.trim() : null,
         min_tokens: toolAction === 'filter' ? toolMinTokens : null,
@@ -206,9 +212,36 @@
         <input id="ds-tool-count" type="number" min="1" max="100000" class="input text-sm font-mono" bind:value={toolCount} />
       </div>
     {:else if toolAction === 'template'}
-      <div>
-        <label class="label" for="ds-tool-template">Template Name or Expression</label>
-        <input id="ds-tool-template" type="text" class="input text-sm font-mono" placeholder="chatml, sharegpt, alpaca, or custom path" bind:value={toolTemplate} />
+      <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+        <div>
+          <label class="label" for="ds-tool-template">Template</label>
+          <select id="ds-tool-template" class="input text-sm font-mono" bind:value={toolTemplate}>
+            <option value="">Model default</option>
+            <option value="auto">auto</option>
+            <option value="chatml">chatml</option>
+            <option value="llama3">llama3</option>
+            <option value="llama2">llama2</option>
+            <option value="mistral">mistral</option>
+            <option value="qwen">qwen</option>
+            <option value="phi">phi</option>
+            <option value="gemma">gemma</option>
+            <option value="raw">raw</option>
+          </select>
+        </div>
+        <div>
+          <label class="label" for="ds-tool-system">System Prompt (optional)</label>
+          <input id="ds-tool-system" type="text" class="input text-sm" placeholder="Used when rows lack a system turn" bind:value={toolSystem} />
+        </div>
+      </div>
+      <div class="flex flex-wrap items-center gap-5 text-sm">
+        <label class="flex items-center gap-2 cursor-pointer">
+          <input type="checkbox" class="rounded" bind:checked={toolAddGenPrompt} />
+          <span>Add generation prompt</span>
+        </label>
+        <label class="flex items-center gap-2 cursor-pointer">
+          <input type="checkbox" class="rounded" bind:checked={toolMaskPrompt} />
+          <span>Mask prompt tokens</span>
+        </label>
       </div>
     {:else if toolAction === 'convert'}
       <div>

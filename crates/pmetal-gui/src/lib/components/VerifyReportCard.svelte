@@ -1,11 +1,20 @@
 <script lang="ts">
+  import { formatBytes } from '#lib/utils.js';
+
   interface Props {
     report: Record<string, unknown>;
   }
 
   let { report }: Props = $props();
 
+  const errors = $derived([
+    ...(Array.isArray(report.problems) ? report.problems.map(String) : []),
+    ...(Array.isArray(report.errors) ? report.errors.map(String) : []),
+  ]);
+
   const statusOk = $derived.by(() => {
+    if (typeof report.complete === 'boolean') return report.complete;
+    if (Array.isArray(report.problems) && report.problems.length > 0) return false;
     if (typeof report.ok === 'boolean') return report.ok;
     if (typeof report.valid === 'boolean') return report.valid;
     if (typeof report.status === 'string') return ['ok', 'pass', 'valid', 'verified'].includes(report.status.toLowerCase());
@@ -13,9 +22,6 @@
     return true;
   });
 
-  const errors = $derived(
-    Array.isArray(report.errors) ? report.errors.map(String) : [],
-  );
   const warnings = $derived(
     Array.isArray(report.warnings) ? report.warnings.map(String) : [],
   );
@@ -23,13 +29,18 @@
   const metrics = $derived.by(() => {
     const entries: Array<{ label: string; value: string }> = [];
     for (const [k, v] of Object.entries(report)) {
-      if (['ok', 'valid', 'status', 'errors', 'warnings', 'shards', 'files', 'missing_keys', 'unexpected_keys'].includes(k)) {
+      if (['complete', 'ok', 'valid', 'status', 'problems', 'errors', 'warnings', 'shards', 'files', 'missing_keys', 'unexpected_keys'].includes(k)) {
         continue;
       }
       if (v === null || v === undefined || typeof v === 'object') continue;
       entries.push({
-        label: k.replace(/_/g, ' '),
-        value: typeof v === 'number' ? v.toLocaleString() : String(v),
+        label: k === 'weight_bytes' ? 'weight size' : k.replace(/_/g, ' '),
+        value:
+          k === 'weight_bytes' && typeof v === 'number'
+            ? formatBytes(v)
+            : typeof v === 'number'
+              ? v.toLocaleString()
+              : String(v),
       });
     }
     return entries;

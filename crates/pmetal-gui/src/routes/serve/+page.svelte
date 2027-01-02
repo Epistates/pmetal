@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onDestroy } from 'svelte';
+  import { untrack } from 'svelte';
   import {
     errorMessage,
     getServeMetrics,
@@ -44,7 +44,6 @@
   let metricsError = $state<string | null>(null);
   let autoPoll = $state(true);
   let pollMs = $state(3000);
-  let pollTimer: ReturnType<typeof setInterval> | null = null;
 
   async function refreshMetrics() {
     if (metricsLoading) return;
@@ -60,20 +59,12 @@
   }
 
   $effect(() => {
-    if (pollTimer) {
-      clearInterval(pollTimer);
-      pollTimer = null;
-    }
     const shouldPoll = autoPoll && Boolean(runningServe);
     const interval = pollMs;
-    if (shouldPoll && typeof setInterval !== 'undefined') {
-      void refreshMetrics();
-      pollTimer = setInterval(() => void refreshMetrics(), interval);
-    }
-  });
-
-  onDestroy(() => {
-    if (pollTimer) clearInterval(pollTimer);
+    if (!shouldPoll || typeof setInterval === 'undefined') return;
+    untrack(() => void refreshMetrics());
+    const timer = setInterval(() => void refreshMetrics(), interval);
+    return () => clearInterval(timer);
   });
 
   // Interactive endpoint inspector
@@ -97,6 +88,7 @@
         path,
         method,
         body: method === 'POST' ? body || '{}' : null,
+        apiKey: apiKey.trim() || null,
       });
     } catch (e) {
       probeError = errorMessage(e);
@@ -215,6 +207,7 @@
         />
         <select class="input py-1 text-xs w-20" aria-label="Polling interval" bind:value={pollMs}>
           <option value={2000}>2s</option>
+          <option value={3000}>3s</option>
           <option value={5000}>5s</option>
           <option value={10000}>10s</option>
         </select>

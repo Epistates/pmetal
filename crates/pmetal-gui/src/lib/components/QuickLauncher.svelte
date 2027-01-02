@@ -111,7 +111,7 @@
       })),
     );
 
-    const recipeEntries: LaunchEntry[] = (['train', 'grpo', 'preference'] as const).flatMap((kind) =>
+    const recipeEntries: LaunchEntry[] = (['train', 'grpo', 'preference', 'serve'] as const).flatMap((kind) =>
       recipesFor(kind).map((r) => ({
         id: `recipe:${kind}:${r.id}`,
         label: r.label,

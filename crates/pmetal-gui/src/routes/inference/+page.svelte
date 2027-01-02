@@ -84,7 +84,9 @@
     if (!d || !selectedModel) return '';
     const parts: string[] = [];
     if (d.family) parts.push(d.family);
-    parts.push(params.noThinking ? 'instruct' : 'thinking');
+    if (visibility.showThinkingControls) {
+      parts.push(params.noThinking ? 'instruct' : 'thinking');
+    }
     if (d.quant_bits != null) parts.push(`${d.quant_bits}-bit`);
     if (d.temperature != null) parts.push(`t=${d.temperature}`);
     return parts.join(' · ');
@@ -448,6 +450,7 @@
         bind:maxTokens={params.maxTokens}
         bind:showParams
         bind:showThinking
+        showThinkingToggle={visibility.showThinkingControls}
         bind:compareAb
         bind:enableWebSearch
         bind:enablePython

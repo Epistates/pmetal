@@ -257,6 +257,12 @@ export function buildInferSpec(opts: {
         : p.backend !== 'auto'
           ? p.backend
           : undefined;
+  const isqTrimmed = p.isq.trim();
+  const isqActive = isqTrimmed !== '' && isqTrimmed !== 'off' && isqTrimmed !== 'none';
+  const kvQuantEnabled = p.kvQuant !== '0';
+  const pleCacheEnabled = v.showPleControls && p.pleOffload !== 'off' && p.pleOffload !== 'disable';
+  const specActive =
+    p.draftModel.trim() !== '' || p.pld || (v.showMtpControls && p.mtp);
   return {
     model,
     lora,
@@ -274,10 +280,10 @@ export function buildInferSpec(opts: {
     stop_token: stops.length > 0 ? stops : undefined,
     json: p.jsonMode || undefined,
     fp8: p.fp8 || undefined,
-    isq: p.isq.trim() || undefined,
-    isq_imatrix: p.isqImatrix.trim() || undefined,
+    isq: isqTrimmed || undefined,
+    isq_imatrix: isqActive ? (p.isqImatrix.trim() || undefined) : undefined,
     auto_layers: p.autoLayers || undefined,
-    resident_layers: p.residentLayers ?? undefined,
+    resident_layers: p.autoLayers ? undefined : (p.residentLayers ?? undefined),
     no_thinking: v.showThinkingControls && p.noThinking ? true : undefined,
     hide_thinking: v.showThinkingControls && p.hideThinking ? true : undefined,
     reasoning_effort: v.showReasoningEffort && p.reasoningEffort ? p.reasoningEffort : undefined,
@@ -308,10 +314,10 @@ export function buildInferSpec(opts: {
           : p.kvQuant === 'auto' || p.kvQuant === '0' || p.kvQuant.startsWith('tq')
             ? undefined
             : parseInt(p.kvQuant, 10),
-    kv_k_bits: p.kvKBits ?? undefined,
-    kv_v_bits: p.kvVBits ?? undefined,
-    kv_group_size: p.kvGroupSize ?? undefined,
-    kv_qjl: p.kvQjl || undefined,
+    kv_k_bits: kvQuantEnabled ? (p.kvKBits ?? undefined) : undefined,
+    kv_v_bits: kvQuantEnabled ? (p.kvVBits ?? undefined) : undefined,
+    kv_group_size: kvQuantEnabled ? (p.kvGroupSize ?? undefined) : undefined,
+    kv_qjl: kvQuantEnabled && p.kvQjl ? true : undefined,
     no_kv_quant: p.kvQuant === '0' ? true : undefined,
     kv_turboquant:
       p.kvQuant === 'tq4' ||
@@ -334,9 +340,9 @@ export function buildInferSpec(opts: {
     chat_template_kwargs: p.chatTemplateKwargs.trim() || undefined,
     ple_model: v.showPleControls && p.pleModel.trim() ? p.pleModel.trim() : undefined,
     ple_offload: v.showPleControls && p.pleOffload ? p.pleOffload : undefined,
-    ple_cache_mb: v.showPleControls ? (p.pleCacheMb ?? undefined) : undefined,
+    ple_cache_mb: pleCacheEnabled ? (p.pleCacheMb ?? undefined) : undefined,
     loop_layers: v.showLoopControls && p.loopLayers.trim() ? p.loopLayers.trim() : undefined,
-    adaptive_verify: p.adaptiveVerify || undefined,
+    adaptive_verify: specActive && p.adaptiveVerify ? true : undefined,
     pld: p.pld || undefined,
     pld_draft_tokens: p.pld ? (p.pldDraftTokens ?? undefined) : undefined,
     top_logits: p.topLogits ?? undefined,

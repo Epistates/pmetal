@@ -11,6 +11,7 @@
     maxTokens: number;
     showParams: boolean;
     showThinking: boolean;
+    showThinkingToggle?: boolean;
     compareAb: boolean;
     enableWebSearch: boolean;
     enablePython: boolean;
@@ -31,6 +32,7 @@
     maxTokens = $bindable(),
     showParams = $bindable(),
     showThinking = $bindable(),
+    showThinkingToggle = true,
     compareAb = $bindable(),
     enableWebSearch = $bindable(),
     enablePython = $bindable(),
@@ -146,10 +148,12 @@
     Params
   </button>
 
-  <label class="flex items-center gap-2 text-sm cursor-pointer">
-    <input type="checkbox" class="rounded" bind:checked={showThinking} />
-    <span class="text-surface-600 dark:text-surface-400">Show thinking</span>
-  </label>
+  {#if showThinkingToggle}
+    <label class="flex items-center gap-2 text-sm cursor-pointer">
+      <input type="checkbox" class="rounded" bind:checked={showThinking} />
+      <span class="text-surface-600 dark:text-surface-400">Show thinking</span>
+    </label>
+  {/if}
 
   {#if loraPath.trim()}
     <label class="flex items-center gap-2 text-sm cursor-pointer" title="Stream Base model and Fine-tuned Adapter side by side">

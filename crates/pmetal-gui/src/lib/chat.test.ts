@@ -75,7 +75,7 @@ describe('chat helpers', () => {
   test('buildInferSpec gates direct-metal, thinking, ISQ, stop tokens, JSON mode, and MoE cache', () => {
     const params = defaultChatParams();
     params.backend = 'direct-metal';
-    params.isq = 'q4_0';
+    params.isq = 'q4';
     params.isqImatrix = '/tmp/im.gguf';
     params.autoLayers = true;
     params.residentLayers = 16;
@@ -83,6 +83,7 @@ describe('chat helpers', () => {
     params.jsonMode = true;
     params.pld = true;
     params.pldDraftTokens = 6;
+    params.adaptiveVerify = true;
     params.noThinking = true;
     params.thinkingBudget = 256;
     params.expertCacheMb = 4096;
@@ -101,13 +102,44 @@ describe('chat helpers', () => {
     expect(gated.no_thinking).toBeUndefined();
     expect(gated.thinking_budget).toBeUndefined();
     expect(gated.expert_cache_mb).toBeUndefined();
-    expect(gated.isq).toBe('q4_0');
+    expect(gated.isq).toBe('q4');
     expect(gated.isq_imatrix).toBe('/tmp/im.gguf');
     expect(gated.auto_layers).toBe(true);
-    expect(gated.resident_layers).toBe(16);
+    expect(gated.resident_layers).toBeUndefined();
     expect(gated.stop_token).toEqual(['<|end|>', '###']);
     expect(gated.json).toBe(true);
     expect(gated.pld_draft_tokens).toBe(6);
+    expect(gated.adaptive_verify).toBe(true);
+
+    // Turning off ISQ, KV quant, PLE offload, and speculation strips dependent knobs.
+    const disabled = defaultChatParams();
+    disabled.isq = 'off';
+    disabled.isqImatrix = '/tmp/im.gguf';
+    disabled.autoLayers = false;
+    disabled.residentLayers = 12;
+    disabled.kvQuant = '0';
+    disabled.kvKBits = 4;
+    disabled.kvVBits = 4;
+    disabled.kvGroupSize = 64;
+    disabled.kvQjl = true;
+    disabled.pleOffload = 'disable';
+    disabled.pleCacheMb = 512;
+    disabled.adaptiveVerify = true;
+    const stripped = buildInferSpec({
+      model: 'org/m',
+      prompt: 'hi',
+      systemMessage: '',
+      params: disabled,
+      visibility: allVisible,
+    });
+    expect(stripped.isq_imatrix).toBeUndefined();
+    expect(stripped.resident_layers).toBe(12);
+    expect(stripped.kv_k_bits).toBeUndefined();
+    expect(stripped.kv_v_bits).toBeUndefined();
+    expect(stripped.kv_group_size).toBeUndefined();
+    expect(stripped.kv_qjl).toBeUndefined();
+    expect(stripped.ple_cache_mb).toBeUndefined();
+    expect(stripped.adaptive_verify).toBeUndefined();
 
     const open = buildInferSpec({
       model: 'org/m',

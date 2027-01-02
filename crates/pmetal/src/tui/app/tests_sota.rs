@@ -192,3 +192,29 @@ fn manual_model_edit_resolves_profile_and_p_opens_recipes() {
     key(&mut app, KeyCode::Enter);
     assert_eq!(app.forms.training.panel().form.value("Quantization"), "nf4");
 }
+
+#[test]
+fn cluster_preview_key_opens_picker_when_models_exist() {
+    let mut app = test_app(Tab::Cluster);
+    let dir = tempfile::tempdir().unwrap();
+    let model = crate::tui::tabs::ModelEntry {
+        id: "org/test-causal".to_string(),
+        path: dir.path().to_path_buf(),
+        size_bytes: 1_000_000,
+        architecture: Some("Qwen3ForCausalLM".to_string()),
+        params: None,
+        quantization: None,
+        modified: String::new(),
+        source: crate::tui::tabs::ModelSource::Custom(dir.path().to_path_buf()),
+        base_model: None,
+        fit_estimate: None,
+        profile: pmetal_core::inspect_model_id("org/test-causal"),
+    };
+    app.models.models = vec![model];
+    key(&mut app, KeyCode::Char('p'));
+    assert!(matches!(
+        app.modal_stack.last(),
+        Some(Modal::ModelPicker { .. })
+    ));
+    assert!(matches!(app.pending, Some(Pending::ClusterPreviewModel)));
+}

@@ -10,7 +10,6 @@ mod device;
 mod inference;
 mod jobs;
 mod models;
-mod ollama;
 pub mod panel;
 mod plugins;
 mod serve;
@@ -35,7 +34,6 @@ pub use models::{
     ModelEntry, ModelSource, ModelsTab, fit_style, is_lora_adapter, query_device_spec,
     record_base_model, scan as scan_models,
 };
-pub use ollama::OllamaTab;
 pub use panel::{Applied, FormTab, Pick, RunState};
 pub use plugins::{MCP_SNIPPET, PluginsTab};
 pub use serve::ServeTab;

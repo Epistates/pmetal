@@ -163,43 +163,58 @@
         </div>
         <div>
           <label class="label" for="inf-isq">In-situ Quant (ISQ)</label>
-          <input id="inf-isq" type="text" class="input py-1.5 text-xs font-mono" placeholder="e.g. q4_0, q8_0" bind:value={params.isq} />
+          <select id="inf-isq" class="input py-1.5 text-xs font-mono" bind:value={params.isq}>
+            <option value="">Default</option>
+            <option value="off">off</option>
+            <option value="auto">auto</option>
+            <option value="q4">q4</option>
+            <option value="q6">q6</option>
+            <option value="q8">q8</option>
+            <option value="mxfp4">mxfp4</option>
+            <option value="nvfp4">nvfp4</option>
+            <option value="dynamic-q4">dynamic-q4</option>
+            <option value="dynamic-q8">dynamic-q8</option>
+          </select>
         </div>
         <div>
           <label class="label" for="inf-prefill">Prefill Step Size</label>
           <input id="inf-prefill" type="number" class="input py-1.5 text-xs font-mono" min="1" placeholder="2048" bind:value={params.prefillStepSize} />
         </div>
-        <div>
-          <label class="label" for="inf-res-layers">Resident Layers</label>
-          <input id="inf-res-layers" type="number" class="input py-1.5 text-xs font-mono" min="0" placeholder="Auto" bind:value={params.residentLayers} />
-        </div>
+        {#if !params.autoLayers}
+          <div>
+            <label class="label" for="inf-res-layers">Resident Layers</label>
+            <input id="inf-res-layers" type="number" class="input py-1.5 text-xs font-mono" min="0" placeholder="Auto" bind:value={params.residentLayers} />
+          </div>
+        {/if}
         <div>
           <label class="label" for="inf-top-logits">Top Logits</label>
           <input id="inf-top-logits" type="number" class="input py-1.5 text-xs font-mono" min="0" placeholder="Off" bind:value={params.topLogits} />
         </div>
       </div>
 
-      {#if params.isq.trim()}
+      {#if params.isq !== '' && params.isq !== 'off'}
         <div>
           <label class="label" for="inf-isq-im">ISQ IMatrix Path</label>
           <input id="inf-isq-im" type="text" class="input py-1.5 text-xs font-mono" placeholder="/path/to/imatrix.gguf" bind:value={params.isqImatrix} />
         </div>
       {/if}
 
-      <div class="grid grid-cols-3 gap-2">
-        <div>
-          <label class="label" for="inf-kv-k">K Bits</label>
-          <input id="inf-kv-k" type="number" class="input py-1.5 text-xs font-mono" min="2" max="8" placeholder="Auto" bind:value={params.kvKBits} />
+      {#if params.kvQuant !== '0'}
+        <div class="grid grid-cols-3 gap-2">
+          <div>
+            <label class="label" for="inf-kv-k">K Bits</label>
+            <input id="inf-kv-k" type="number" class="input py-1.5 text-xs font-mono" min="2" max="8" placeholder="Auto" bind:value={params.kvKBits} />
+          </div>
+          <div>
+            <label class="label" for="inf-kv-v">V Bits</label>
+            <input id="inf-kv-v" type="number" class="input py-1.5 text-xs font-mono" min="2" max="8" placeholder="Auto" bind:value={params.kvVBits} />
+          </div>
+          <div>
+            <label class="label" for="inf-kv-grp">Group</label>
+            <input id="inf-kv-grp" type="number" class="input py-1.5 text-xs font-mono" min="16" placeholder="64" bind:value={params.kvGroupSize} />
+          </div>
         </div>
-        <div>
-          <label class="label" for="inf-kv-v">V Bits</label>
-          <input id="inf-kv-v" type="number" class="input py-1.5 text-xs font-mono" min="2" max="8" placeholder="Auto" bind:value={params.kvVBits} />
-        </div>
-        <div>
-          <label class="label" for="inf-kv-grp">Group</label>
-          <input id="inf-kv-grp" type="number" class="input py-1.5 text-xs font-mono" min="16" placeholder="64" bind:value={params.kvGroupSize} />
-        </div>
-      </div>
+      {/if}
 
       <div class="flex flex-wrap gap-x-4 gap-y-2">
         <label class="flex items-center gap-1.5 cursor-pointer">
@@ -210,10 +225,12 @@
           <input type="checkbox" class="rounded" bind:checked={params.autoLayers} />
           <span>Auto layers</span>
         </label>
-        <label class="flex items-center gap-1.5 cursor-pointer">
-          <input type="checkbox" class="rounded" bind:checked={params.kvQjl} />
-          <span>KV QJL</span>
-        </label>
+        {#if params.kvQuant !== '0'}
+          <label class="flex items-center gap-1.5 cursor-pointer">
+            <input type="checkbox" class="rounded" bind:checked={params.kvQjl} />
+            <span>KV QJL</span>
+          </label>
+        {/if}
       </div>
 
       {#if visibility.showAneControls && params.backend === 'ane'}
@@ -290,10 +307,12 @@
           <input type="checkbox" class="rounded" bind:checked={params.pld} />
           <span>Prompt Lookup (PLD)</span>
         </label>
-        <label class="flex items-center gap-1.5 cursor-pointer">
-          <input type="checkbox" class="rounded" bind:checked={params.adaptiveVerify} />
-          <span>Adaptive Verify</span>
-        </label>
+        {#if params.draftModel.trim() !== '' || params.pld || (visibility.showMtpControls && params.mtp)}
+          <label class="flex items-center gap-1.5 cursor-pointer">
+            <input type="checkbox" class="rounded" bind:checked={params.adaptiveVerify} />
+            <span>Adaptive Verify</span>
+          </label>
+        {/if}
         {#if visibility.showMtpControls}
           <label class="flex items-center gap-1.5 cursor-pointer">
             <input type="checkbox" class="rounded" bind:checked={params.mtp} />
@@ -388,10 +407,12 @@
                 <option value="disable">Disable</option>
               </select>
             </div>
-            <div>
-              <label class="label" for="inf-ple-mb">PLE Cache (MB)</label>
-              <input id="inf-ple-mb" type="number" class="input py-1.5 text-xs font-mono" min="0" placeholder="Auto" bind:value={params.pleCacheMb} />
-            </div>
+            {#if params.pleOffload !== 'off' && params.pleOffload !== 'disable'}
+              <div>
+                <label class="label" for="inf-ple-mb">PLE Cache (MB)</label>
+                <input id="inf-ple-mb" type="number" class="input py-1.5 text-xs font-mono" min="0" placeholder="Auto" bind:value={params.pleCacheMb} />
+              </div>
+            {/if}
           </div>
         {/if}
         {#if visibility.showLoopControls}

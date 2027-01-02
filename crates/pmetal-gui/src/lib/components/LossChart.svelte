@@ -159,7 +159,7 @@
         >
           <div class="font-semibold text-[var(--ink-primary)]">step {hovered.step}</div>
           {#if showLoss}<div class="text-[var(--teal-soft-ink)]">loss {formatMetric(hovered.loss, 4)}</div>{/if}
-          {#if showLr}<div class="text-amber-700 dark:text-amber-300">lr {formatMetric(hovered.learning_rate, 4)}</div>{/if}
+          {#if showLr}<div class="text-amber-700 dark:text-amber-300">lr {hovered.learning_rate > 0 && hovered.learning_rate < 1e-3 ? hovered.learning_rate.toExponential(2) : formatMetric(hovered.learning_rate, 4)}</div>{/if}
           {#if showTps}<div class="text-emerald-700 dark:text-emerald-300">{formatMetric(hovered.tokens_per_second, 0)} tok/s</div>{/if}
         </div>
       {/if}
