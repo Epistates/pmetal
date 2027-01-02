@@ -1,6 +1,6 @@
 # Quick Start
 
-Get started with PMetal's Python SDK: fine-tune and run inference in a few lines.
+Configure a fine-tuning job, run inference with the resulting adapter, and collect latency and throughput measurements from Python.
 
 PMetal exposes a typed Python extension module (PyO3, one abi3 wheel for CPython 3.11 and later).
 It needs macOS 14 or later on Apple Silicon.
@@ -40,24 +40,24 @@ weights.
 
 ```python
 # One prompt (the model is loaded for the call)
-text = pmetal.infer("Qwen/Qwen3-0.6B", "What is 2+2?", chat=True, no_thinking=True)
+text = pmetal.infer("Qwen/Qwen3-0.6B", "Extract the order ID from: Refund requested for order PO-417.", chat=True, no_thinking=True)
 print(text)
 
 # With a LoRA adapter
 text = pmetal.infer(
     "Qwen/Qwen3-0.6B",
-    "Explain quantum entanglement",
+    "Summarize the escalation policy for overdue invoices.",
     lora="./output/adapter_model.safetensors",
 )
 
 # Sampling options are InferSpec's; a sampling option you leave out takes the model's own value
-text = pmetal.infer("Qwen/Qwen3-0.6B", "Tell me a story", temperature=0.8, max_tokens=512, seed=1)
+text = pmetal.infer("Qwen/Qwen3-0.6B", "Draft a maintenance notice for a planned database migration.", temperature=0.8, max_tokens=512, seed=1)
 # Inspect Apple Silicon chip, Metal 4 / NAX / ANE, and memory
 info = pmetal.system_info()
 print(info["gpu_name"], info["total_memory_bytes"] / (1024**3), "GB")
 
 # One prompt with decode throughput and stop metrics
-res = pmetal.infer_with_metrics("Qwen/Qwen3-0.6B", "What is 2+2?", chat=True, no_thinking=True)
+res = pmetal.infer_with_metrics("Qwen/Qwen3-0.6B", "Extract the order ID from: Refund requested for order PO-417.", chat=True, no_thinking=True)
 print(res.text, f"({res.num_generated} tokens in {res.generation_seconds:.2f}s)")
 ```
 
@@ -65,12 +65,12 @@ For many prompts against one model, keep a `Model` loaded:
 
 ```python
 model = pmetal.Model.load("Qwen/Qwen3-0.6B")
-print(model.generate("The capital of France is", max_tokens=16, temperature=0.0))
-for piece in model.stream("Once upon a time", max_tokens=64):
+print(model.generate("The incident report identifies the root cause as", max_tokens=16, temperature=0.0))
+for piece in model.stream("Deployment summary: the canary passed all health checks.", max_tokens=64):
     print(piece, end="", flush=True)
 ```
 
-For an Unsloth / TRL-style workflow (`FastLanguageModel`, `SFTConfig`, `SFTTrainer`, `GRPOConfig`, `GRPOTrainer`), see [Full Control](/python/full-control/#unsloth-trl-facade).
+For quantized model loading, adapter configuration, and supervised or reward-based training, see [Model and trainer interfaces](full-control.md#model-and-trainer-interfaces).
 
 ## See Also
 

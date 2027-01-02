@@ -61,6 +61,8 @@ Before reporting, collect:
 
 ## Coding Guidelines
 
+For documentation changes, follow the [README and API documentation guidelines](../CONTRIBUTING.md#documentation). Include a reproducible example and explain how to verify the result.
+
 ### Rust Style
 
 - Follow the [Rust API Guidelines](https://rust-lang.github.io/api-guidelines/)

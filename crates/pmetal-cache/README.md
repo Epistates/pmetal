@@ -1,7 +1,6 @@
 # pmetal-cache
 
-KV caches, prefix reuse and speculative-decoding state for PMetal's decoder
-models.
+Manage decoder state across generation steps and requests. This crate implements attention KV caches, recurrent state, prompt prefix reuse, and state tracking for speculative decoding.
 
 ## Overview
 

@@ -1,10 +1,10 @@
 # pmetal-data
 
-Dataset loading and preprocessing for LLM training.
+Read training datasets, apply model-specific chat templates, and prepare token batches for PMetal training and evaluation.
 
 ## Overview
 
-This crate provides data loading, preprocessing, and batching utilities optimized for LLM fine-tuning. It supports multiple dataset formats and includes advanced features like sequence packing and chat template application.
+The data pipeline normalizes input records, renders conversations with the checkpoint’s chat template, and tokenizes the resulting text. Sequence packing combines examples into batches to reduce padding.
 
 `pmetal-trainer`, `pmetal-models`, `pmetal-serve`, `pmetal-speech`, `pmetal-ffi`, the `pmetal` CLI, and the Python bindings use it for datasets, tokenizers, chat templates, and image preprocessing. Inference-only crates enable `runtime` without `datasets` to drop Arrow, Parquet, CSV, `flate2`, and `memmap2`. It depends on `pmetal-core`, `pmetal-gguf`, and (with `runtime`) `pmetal-runtime`.
 
@@ -216,7 +216,7 @@ fn format(model_dir: &Path) -> pmetal_core::Result<(Vec<u32>, Vec<i64>)> {
 
     // Every assistant turn is a response span; the labels are -100 everywhere else.
     TrainingSampleBuilder::new(template).build_tokenized(
-        &[Message::user("Hello!"), Message::assistant("Hi there!")],
+        &[Message::user("Route: My invoice is incorrect."), Message::assistant("BILLING")],
         &tokenizer,
         2048,
     )

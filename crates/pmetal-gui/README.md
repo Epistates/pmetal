@@ -1,13 +1,10 @@
 # pmetal-gui
 
-Desktop GUI application for PMetal built with Tauri + Svelte + TailwindCSS.
+Manage model checkpoints and datasets, configure training jobs, monitor execution, and operate local inference servers from the PMetal desktop application.
 
 ## Overview
 
-A desktop application for visual model management, training, serving and evaluation on Apple
-Silicon. Every `pmetal` command has a form in the GUI, drawn from the same job specs in
-`pmetal-core` that the CLI, the TUI, the MCP server and the Python bindings are built from, so a
-field, its default and its range are the command line's own.
+The Tauri and Svelte application builds job forms from the same `pmetal-core` specifications as the CLI, terminal UI, MCP server, and Python bindings. Field names, defaults, and accepted ranges stay consistent when moving from interactive configuration to scripted execution.
 
 ## Pages
 

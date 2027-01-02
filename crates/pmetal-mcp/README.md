@@ -1,16 +1,10 @@
 # pmetal-mcp
 
-PMetal as a Model Context Protocol server: Claude Desktop, Claude Code or any
-other MCP client can train, run and manage models on a Mac through it.
+Expose PMetal jobs, model management, and inference to Model Context Protocol clients over stdio. Clients can start background jobs, track progress, and cancel work.
 
 ## Overview
 
-The server speaks MCP over stdio and exposes the PMetal toolkit as tools:
-training and the other job types, inference, model and dataset management,
-quantization, merging, evaluation and benchmarks. Long work starts as a
-background job and returns a job id; the client follows it with `job_status`
-and `job_logs` and steers it with `stop_job` and the adaptive-learning-rate
-tools.
+The server exposes tools for training, inference, dataset management, quantization, merging, evaluation, and benchmarking. Long-running operations return a job ID. Use `job_status` and `job_logs` to inspect progress, the learning rate controls to adjust training, and `stop_job` to cancel execution.
 
 It is the `mcp` feature of the `pmetal` CLI (`pmetal mcp`; the release binary
 and the Homebrew formula include it) and also builds as its own binary,

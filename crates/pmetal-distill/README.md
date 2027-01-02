@@ -1,10 +1,10 @@
 # pmetal-distill
 
-Knowledge distillation losses for training on Apple Silicon.
+Train a student model against a fixed teacher using differentiable distillation losses on Apple Silicon.
 
 ## Overview
 
-This crate provides knowledge distillation utilities for training smaller student models to mimic larger teacher models. Every loss is an expression over `pmetal-runtime` arrays, so it runs on the GPU and the student is trained by differentiating it. The teacher is always a constant: no loss sends gradient into it.
+Each loss operates on `pmetal-runtime` arrays. The runtime differentiates the loss with respect to the student on the GPU and keeps the teacher gradients disabled.
 
 `pmetal-trainer` builds its distillation trainers on it (`DistillationTrainer`, the RLKD and cross-vocabulary paths), and the `pmetal` CLI exposes them as `pmetal distill`. At runtime it depends only on `pmetal-runtime` from the workspace (plus proc-macro `pmetal-core-derive`).
 

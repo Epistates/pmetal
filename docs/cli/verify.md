@@ -1,10 +1,8 @@
 # pmetal verify
 
-Check that a model directory is complete and undamaged.
+Check checkpoint structure before loading weights.
 
-A download that stopped before the last shard leaves a directory that looks like a model and fails
-when a command loads it. `pmetal verify` reads only the file headers (a few kilobytes per file,
-however large the weights) and says what is missing.
+`pmetal verify` checks metadata, shard presence, and file sizes without reading every tensor. To validate downloaded weights against Hub digests, use [`pmetal download --verify-sha256`](download.md).
 
 ## Usage
 

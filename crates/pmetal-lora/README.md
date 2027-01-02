@@ -1,10 +1,10 @@
 # pmetal-lora
 
-LoRA and QLoRA training implementations with Metal acceleration.
+Train low-rank adapters against frozen or quantized model weights on Apple Silicon. Configure the target projections, rank, scaling, and initialization for each run.
 
 ## Overview
 
-This crate provides Low-Rank Adaptation (LoRA) and Quantized LoRA (QLoRA) training for LLMs on Apple Silicon. Adapters attach to the projections of the same model the inference path loads, so every architecture it loads can be fine-tuned.
+Low-Rank Adaptation (LoRA) attaches trainable parameters to selected projections of a supported base model. Quantized LoRA (QLoRA) keeps the frozen weights quantized. Check the architecture and checkpoint format before selecting an adapter configuration.
 
 `pmetal-trainer` trains the models built here, and the `pmetal` CLI and the Python bindings reach it through the trainer. It builds on `pmetal-models` (the `DynamicModel` it adapts), `pmetal-cache` and `pmetal-runtime`, where the adapter itself lives as a property of `Linear`.
 

@@ -1,7 +1,6 @@
 # pmetal-gguf
 
-Reading, writing, dequantizing and quantizing GGUF files, the single-file format for GGML-family
-inference runtimes. Implements the GGUF specification (versions 1 to 3) and the ggml block formats.
+Read, write, quantize, and dequantize GGUF checkpoints in Rust. The crate implements GGUF versions 1 through 3 and the ggml block formats used by GGML-family inference runtimes.
 
 It is plain Rust with no GPU or runtime dependency. `pmetal-models` loads GGUF checkpoints through
 it, `pmetal-data` builds a tokenizer from the one a file carries, `pmetal-hub` verifies GGUF
@@ -59,7 +58,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let weights: Vec<f32> = (0..rows * cols).map(|i| (i as f32 * 0.05).sin()).collect();
     let packed = quantize::quantize_tensor(&weights, GgmlType::Q8_0, cols, None)?;
 
-    let mut builder = GgufBuilder::with_model("llama", "tiny");
+    let mut builder = GgufBuilder::with_model("llama", "quantization-fixture");
     builder.add_raw_tensor(
         "blk.0.ffn_up.weight",
         vec![rows as u64, cols as u64],
@@ -199,7 +198,7 @@ let cal = quantizer.calibrate_tensor(
 );
 assert!(matches!(cal.quant_type, GgmlType::Q8K | GgmlType::Q6K | GgmlType::Q5K | GgmlType::Q4K | GgmlType::Q3K | GgmlType::Q2K));
 
-let mut builder = GgufBuilder::with_model("llama", "tiny");
+let mut builder = GgufBuilder::with_model("llama", "quantization-fixture");
 builder.add_metadata("llama.context_length", MetadataValue::Uint32(4096));
 let mut cursor = Cursor::new(builder.build_to_bytes().unwrap());
 let content = GgufContent::read(&mut cursor).unwrap();

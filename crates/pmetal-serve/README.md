@@ -1,10 +1,10 @@
 # pmetal-serve
 
-OpenAI-, Anthropic-, and Ollama-compatible inference server for PMetal.
+Serve models through OpenAI, Anthropic Messages, and Ollama APIs. PMetal supports streaming responses, continuous batching, and per-request LoRA selection.
 
 ## Overview
 
-This crate provides a drop-in local inference backend compatible with the OpenAI, Anthropic Messages, and native Ollama APIs. Built on Axum, it serves PMetal models via standard HTTP/WebSocket endpoints with SSE/NDJSON streaming, batched multi-LoRA adapters, quantized continuous batching, grammar-constrained decoding, speech synthesis/transcription, image generation/upscaling, music, and video.
+The Axum server handles HTTP and WebSocket requests, including SSE and NDJSON streams. It supports quantized continuous batching and grammar-constrained decoding. Optional backends add speech synthesis and transcription, image generation and upscaling, music, and video.
 
 It builds on `pmetal-models`, `pmetal-data` (without `datasets`), `pmetal-cache`, `pmetal-hub`, and `pmetal-runtime` (plus default features `distributed`, `speech`, `image`, `music`, `video`). The `pmetal` CLI (`pmetal serve`) is its main user, and engine flags live in `pmetal_core::jobs::ServeSpec`.
 
@@ -64,7 +64,7 @@ pmetal serve --model Qwen/Qwen3-0.6B --port 8080
 # Query with curl
 curl http://localhost:8080/v1/chat/completions \
   -H "Content-Type: application/json" \
-  -d '{"model": "Qwen/Qwen3-0.6B", "messages": [{"role": "user", "content": "Hello"}]}'
+  -d '{"model": "Qwen/Qwen3-0.6B", "messages": [{"role": "user", "content": "Summarize: Deployment paused after the error rate rose."}]}'
 ```
 
 ### As a Library

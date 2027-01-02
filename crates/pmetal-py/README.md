@@ -1,8 +1,6 @@
 # pmetal (Python)
 
-Fine-tuning and inference for Apple Silicon, from Python. The extension module
-wraps the same code `pmetal` the command line runs; a job you can do there, you
-can do here with the same fields, defaults and checks.
+Run training and inference from Python on Apple Silicon. The native extension shares job definitions, defaults, and validation with the PMetal CLI.
 
 - macOS 14 or later, Apple Silicon (arm64) only. CPython 3.11–3.15 (`abi3` wheel for standard GIL builds) plus a dedicated free-threaded CPython 3.14t wheel (`cp314-cp314t-macosx_14_0_arm64`, `PYTHON_GIL=0`).
 - Fully typed (`py.typed`, stubs checked with mypy and pyright in strict mode).
@@ -25,14 +23,13 @@ pip install maturin
 maturin develop --profile wheel
 ```
 
-### Switch from Unsloth on Apple Silicon in 1 import
+### Model and trainer interfaces
 
 ```python
-# Replace: from unsloth import FastLanguageModel
 from pmetal import FastLanguageModel, FastVisionModel, SFTConfig, SFTTrainer
 ```
 
-`FastLanguageModel`, `FastVisionModel`, `FastModel`, `SFTTrainer`, and `GRPOTrainer` accept local paths, `list[dict]`, or Hugging Face `Dataset` objects directly.
+Use `FastLanguageModel`, `FastVisionModel`, or `FastModel` to load a checkpoint. Pass a local dataset path, a `list[dict]`, or a Hugging Face `Dataset` to `SFTTrainer` or `GRPOTrainer`.
 
 `just build-wheel` builds a wheel into `target/wheels/` bundling `pmetal`,
 `mlx.metallib`, and one shared relocatable `libpmetal_mlx.dylib` (see
@@ -77,10 +74,8 @@ result = trainer.train()  # releases the GIL; Ctrl-C stops after the step
 print(result.final_loss, result.weights_path)
 ```
 
-`pmetal.finetune("Qwen/Qwen3-0.6B", "train.jsonl", epochs=1)` is the one-line
-form. For Unsloth / TRL-style workflows, `FastLanguageModel`, `SFTConfig`,
-`SFTTrainer`, `GRPOConfig`, and `GRPOTrainer` wrap the same Rust specs and
-native engines:
+Use `pmetal.finetune("Qwen/Qwen3-0.6B", "train.jsonl", epochs=1)` for a direct training call.
+For explicit control over quantization, adapter configuration, and export, use the trainer interfaces backed by the same Rust job specifications.
 
 ```python
 from pmetal import FastLanguageModel, SFTConfig, SFTTrainer
@@ -191,15 +186,15 @@ model = pmetal.Model.load(
     lora=None,
     prefix_cache=True,
 )  # lives on its own thread; supports `with` and `.close()`
-model.generate("The capital of France is", max_tokens=16, temperature=0.0)
-for piece in model.stream("Once upon a time", max_tokens=64):  # sync or `async for` via `astream`
+model.generate("The incident report identifies the root cause as", max_tokens=16, temperature=0.0)
+for piece in model.stream("Deployment summary: the canary passed all health checks.", max_tokens=64):  # sync or `async for` via `astream`
     print(piece, end="", flush=True)
 
 # `model.architecture` returns a `ModelArchitecture` enum (36 architectures incl. DeepSeekV4, KimiLinear, Mistral4)
 # `ExternalBuffer` exposes zero-copy unified-memory views via PEP 3118 (`memoryview`) and DLPack (`__dlpack__`).
 
-pmetal.infer("Qwen/Qwen3-0.6B", "What is 2+2?", chat=True, no_thinking=True)  # InferSpec fields
-res = pmetal.infer_with_metrics("Qwen/Qwen3-0.6B", "What is 2+2?", chat=True)  # InferResult
+pmetal.infer("Qwen/Qwen3-0.6B", "Extract the order ID from: Refund requested for order PO-417.", chat=True, no_thinking=True)  # InferSpec fields
+res = pmetal.infer_with_metrics("Qwen/Qwen3-0.6B", "Extract the order ID from: Refund requested for order PO-417.", chat=True)  # InferResult
 gen = pmetal.DFlashGenerator("Qwen/Qwen3-4B", "z-lab/Qwen3-4B-DFlash-b16")  # also supports `with` / `.close()`
 tokens, metrics = gen.generate(prompt_ids, max_new_tokens=128, temperature=0.7, seed=1)
 ```
@@ -230,7 +225,7 @@ Configuring a template returns a new tokenizer that shares the vocabulary.
 import pmetal
 
 tokenizer = pmetal.get_chat_template(pmetal.Tokenizer.from_pretrained("./model"))
-prompt = tokenizer.apply_chat_template([{"role": "user", "content": "Hello"}], add_generation_prompt=True)
+prompt = tokenizer.apply_chat_template([{"role": "user", "content": "Summarize: Deployment paused after the error rate rose."}], add_generation_prompt=True)
 ids = tokenizer.encode(prompt)
 ```
 
@@ -272,7 +267,7 @@ python stub.py            # regenerate py_src/pmetal/pmetal.pyi after a spec cha
 python -m pytest tests    # about 30 seconds; no download needed
 ```
 
-The suite writes a tiny random checkpoint for generation and training tests and
+The suite writes a randomly initialized checkpoint for generation and training tests and
 serves a fake Hub on localhost. Tests that need a real model, the network, or
 a built CLI binary are skipped unless `PMETAL_TEST_MODEL_DIR` (a local model
 directory), `PMETAL_TEST_HUB=1`, or `PMETAL_BIN` is set.

@@ -3,10 +3,24 @@ name: Python Bindings
 # Builds the wheel with bundled CLI + metallib and runs the test suite against
 # the installed wheel (not an editable install).
 on:
+  # Keep these workflows optional in branch protection. A filtered
+  # workflow cannot report a required check on a docs-only pull request.
   push:
     branches: [main]
+    paths-ignore:
+      - '**/*.md'
+      - 'docs/**'
+      - 'public/**/*.mp4'
+      - 'public/**/*.webp'
+      - 'public/**/*.png'
   pull_request:
     branches: [main]
+    paths-ignore:
+      - '**/*.md'
+      - 'docs/**'
+      - 'public/**/*.mp4'
+      - 'public/**/*.webp'
+      - 'public/**/*.png'
   workflow_dispatch:
 
 # A new push to a pull request cancels its older run; pushes to main share a
@@ -31,8 +45,8 @@ env:
   PMETAL_MLX_PREFIX: ${{ github.workspace }}/.mlx-cache
 
 jobs:
-  # A workflow skipped by a path filter leaves its required checks pending,
-  # while a job skipped by `if` reports success, so the jobs decide.
+  # For mixed changes, run only affected jobs. If classification fails,
+  # fall back to running the checks.
   changes:
     name: Changes
     runs-on: ubuntu-latest

@@ -1,6 +1,6 @@
 # Training Overview
 
-All training methods available in PMetal: SFT, LoRA, DPO, GRPO, distillation, and more.
+Select the objective from the supervision available. Use supervised fine-tuning for labeled responses, preference optimization for ranked answers, GRPO for verifiable rewards, or distillation for teacher outputs. Choose the adapter type and weight precision separately, based on checkpoint support and the memory budget.
 
 PMetal supports the training methods below from the CLI, TUI, GUI, MCP server, Python and Rust. All support cancellation, JSONL metrics logging (`--log-metrics`) and, where the loop has one, adaptive learning rate control.
 

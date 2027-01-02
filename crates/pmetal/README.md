@@ -1,12 +1,12 @@
 # pmetal
 
-**Powdered Metal** — High-performance LLM fine-tuning framework for Apple Silicon, written in Rust.
+**PMetal** provides model training, inference, evaluation, and serving on Apple Silicon. Use the Rust SDK to embed these workflows or the CLI to run them as separate processes.
 
 [![Crates.io](https://img.shields.io/crates/v/pmetal.svg)](https://crates.io/crates/pmetal)
 [![Docs](https://img.shields.io/badge/docs-API-blue.svg)](https://epistates.github.io/pmetal/pmetal/)
 [![License](https://img.shields.io/badge/license-MIT%2FApache--2.0-blue.svg)](../../LICENSE-MIT)
 
-This is the umbrella crate that re-exports all PMetal sub-crates behind feature flags. Add a single dependency to access the full framework:
+The umbrella crate re-exports PMetal components behind Cargo feature flags. For library integrations, disable default features and select the modules the application uses. The `product` profile includes the CLI, terminal UI, serving, MCP, distributed execution, and media tools.
 
 ```toml
 [dependencies]
@@ -60,7 +60,7 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let mut model = DynamicModel::load(&model_dir)?;
     let tokenizer = Tokenizer::from_model_dir(&model_dir)?;
 
-    let input_ids = tokenizer.encode_with_special_tokens("What is 2+2?")?;
+    let input_ids = tokenizer.encode_with_special_tokens("Extract the order ID from: Refund requested for order PO-417.")?;
     let config = GenerationConfig::sampling(256, 0.7);
 
     let output = generate(|input| model.forward(input, None), &input_ids, config)?;
@@ -137,11 +137,11 @@ cargo run -p pmetal --example device_info
 
 # Inference (low-level DynamicModel + generate_cached_async)
 cargo run -p pmetal --example inference -- \
-    --model ./path/to/model --prompt "What is 2+2?"
+    --model ./path/to/model --prompt "Extract the order ID from: Refund requested for order PO-417."
 
 # Inference (high-level InferenceRunner pipeline)
 cargo run -p pmetal --example inference_runner -- \
-    --model Qwen/Qwen3-0.6B --prompt "What is 2+2?"
+    --model Qwen/Qwen3-0.6B --prompt "Extract the order ID from: Refund requested for order PO-417."
 
 # Fine-tuning with the high-level orchestrator (same pipeline as `pmetal train`)
 cargo run -p pmetal --example orchestrator_train -- \

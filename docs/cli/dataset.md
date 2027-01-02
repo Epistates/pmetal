@@ -1,6 +1,6 @@
 # pmetal dataset
 
-Look at, convert and prepare training data.
+Inspect dataset schemas, validate records, and prepare training and evaluation splits.
 
 Every subcommand reads a dataset as `pmetal train` does: a JSONL, JSON, Parquet, Arrow, CSV or TSV
 file, or a directory (its train split, every shard), with rows in any layout `pmetal dataset

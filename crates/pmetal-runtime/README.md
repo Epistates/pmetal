@@ -1,7 +1,6 @@
 # pmetal-runtime
 
-PMetal's tensor runtime for Apple Silicon: arrays, ops, autodiff, compiled
-graphs, MLX/NAX integration, and custom Metal kernels.
+PMetal’s tensor runtime implements array operations, automatic differentiation, and graph compilation on Apple Silicon. It integrates MLX, custom Metal kernels, and hardware-specific NAX operations.
 
 ## Overview
 

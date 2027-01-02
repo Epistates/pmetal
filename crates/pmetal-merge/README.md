@@ -1,10 +1,10 @@
 # pmetal-merge
 
-Model merging toolkit for Apple Silicon.
+Merge model checkpoints and fuse LoRA adapters into standalone weights on Apple Silicon.
 
 ## Overview
 
-This crate provides utilities for merging multiple fine-tuned models into a single model. It supports various merging strategies and is optimized for memory-efficient processing of large models.
+The merge pipeline processes weights tensor by tensor to limit peak memory use. For checkpoint merging, select a strategy and source weights. For adapter fusion, use the matching base revision and verify that every target projection resolves to a checkpoint tensor.
 
 It computes on `pmetal-runtime` arrays and needs only `pmetal-hub` (plus proc-macro
 `pmetal-core-derive`) from the workspace. `pmetal-trainer` uses its checkpoint
@@ -58,9 +58,7 @@ pmetal-merge = "0.14"
 
 ### A merge, end to end
 
-`MergeBuilder` assembles a configuration and runs it. This one merges two tiny models written
-into a temporary directory, so it needs no downloaded weights; a real merge names model
-directories (or Hugging Face ids) instead.
+This offline integration example creates two checkpoints in a temporary directory and runs a merge with `MergeBuilder`. To merge existing checkpoints, supply model directories or Hugging Face repository IDs.
 
 ```rust
 use std::collections::HashMap;

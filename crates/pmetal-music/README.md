@@ -1,6 +1,6 @@
 # pmetal-music
 
-End-to-end text-to-song music generation on Apple Silicon via MLX, supporting [`ACE-Music/ACE-Music-V1-Flash`](https://huggingface.co/ACE-Music/ACE-Music-V1-Flash) (exposed on the CLI as `pmetal compose`).
+Run the [ACE-Music-V1-Flash](https://huggingface.co/ACE-Music/ACE-Music-V1-Flash) generation pipeline on Apple Silicon with MLX. The crate implements the planning, score, and synthesis stages behind `pmetal compose`.
 
 ## Architecture
 

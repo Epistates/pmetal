@@ -1,10 +1,18 @@
 # PMetal Documentation
 
-Complete documentation index for PMetal (v0.14.0) on Apple Silicon.
+PMetal 0.14.0 provides a shared execution model for training, inference, and serving on Apple Silicon. Use the guides below to plan capacity, validate a run, and operate a deployment.
+
+| Task | References |
+| --- | --- |
+| Establish a baseline | [Hardware requirements](hardware-support.md) · [Architecture support](models/supported.md) · [Memory estimates](cli/fit.md) · [Checkpoint validation](cli/verify.md) |
+| Train a model | [Training objectives](training/overview.md) · [Configuration](configuration/config-file.md) · [Evaluation and checkpoints](cli/train.md) · [Run monitoring](cli/dashboard.md) |
+| Validate a release | [Evaluation tasks](cli/eval.md) · [Benchmarks](benchmarks.md) · [API conformance](conformance-ledger.md) |
+| Deploy and monitor | [Inference server](cli/serve.md) · [Server telemetry](cli/top.md) · [Cluster planning](cli/cluster.md) |
+| Integrate an application | [Rust SDK](sdk/overview.md) · [Python SDK](python/quick-start.md) · [MCP server](cli/mcp.md) |
 
 ## Getting Started
 
-- [Getting Started](getting-started.md): Install PMetal, run your first LoRA fine-tune, chat, and serve
+- [Getting Started](getting-started.md) covers installation, LoRA training, validation, and serving a named adapter.
 - [Installation](installation.md): Homebrew, prebuilt binaries, crates.io, source builds, desktop GUI, and Python wheel
 - [Feature Flags](configuration/feature-flags.md): Cargo feature matrix and minimal library profiles
 - [Configuration File](configuration/config-file.md): YAML training configuration schema

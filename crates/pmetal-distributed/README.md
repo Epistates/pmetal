@@ -1,16 +1,10 @@
 # pmetal-distributed
 
-Distributed training and inference for home clusters of Apple Silicon Macs.
+Coordinate distributed training and model-parallel inference across Apple Silicon hosts connected by Thunderbolt or Ethernet.
 
 ## Overview
 
-This crate runs the same model across 2-8 Macs joined by Thunderbolt or
-Ethernet: ring collectives (all-reduce, reduce-scatter, all-gather, broadcast)
-over authenticated, encrypted links; zero-configuration discovery; gradient
-compression with error feedback; ZeRO-style optimizer sharding; DiLoCo
-low-communication training; pipeline and tensor parallelism;
-and a local UltraFusion planner that wires same-process stage links over
-in-memory channels instead of TCP.
+The runtime supports clusters of 2–8 Macs. Training uses ring collectives, gradient compression with error feedback, ZeRO-style optimizer sharding, or DiLoCo. Inference can partition layers or tensors across hosts. Peer discovery and authenticated, encrypted links connect the nodes. On a single UltraFusion host, the local planner uses in-memory channels between stages.
 
 `pmetal-trainer` uses it to synchronise data-parallel gradients (with
 compression) and the `pmetal` CLI for `cluster` subcommands including

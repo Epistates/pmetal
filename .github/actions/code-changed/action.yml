@@ -112,7 +112,7 @@ runs:
                 python_lint=true
                 continue
                 ;;
-              *.md | docs/* | LICENSE*)
+              *.md | docs/* | public/*.mp4 | public/*.webp | public/*.png | LICENSE*)
                 # Documentation and root licence files (note `*` does not stop
                 # at `/` inside `LICENSE*`, so handle subdirs below).
                 case "$file" in

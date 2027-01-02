@@ -4,18 +4,28 @@ How PMetal's 25 workspace crates (plus standalone `pmetal-ffi` and `pmetal-gui`)
 
 ## Umbrella Crate vs. Sub-Crates
 
-You can consume PMetal either through the umbrella crate (`pmetal`) or by depending on individual `pmetal-*` crates directly. The Rust crates share the `0.12` release series. The Python extension builds as `pmetal` via `maturin` (`pip install pmetal` when published to PyPI, or `just build-wheel` from source).
+You can consume PMetal either through the umbrella crate (`pmetal`) or by depending on individual `pmetal-*` crates directly. The Rust examples target the `0.14` release series. The Python extension builds as `pmetal` via `maturin` (`pip install pmetal` when published to PyPI, or `just build-wheel` from source).
 
-**Important for library authors:** `pmetal`'s default features are tailored for `cargo install pmetal` and include the CLI, trainer, merge and ANE features. For library code, set `default-features = false` and opt in to the modules you actually use:
+**Important for library authors:** `pmetal`'s default features are tailored for `cargo install pmetal` and include the CLI, trainer, merge and ANE features. For library code, set `default-features = false` and enable only the required modules. Select one dependency configuration for each crate.
 
 ```toml
 [dependencies]
 # Inference-only SDK (no CLI, TUI, trainer, or libp2p)
 pmetal = { version = "0.14", default-features = false, features = ["hub", "data", "models"] }
+```
 
+For training, select the following dependency profile.
+
+```toml
+[dependencies]
 # Training + LoRA + distillation (no CLI, TUI, or libp2p)
 pmetal = { version = "0.14", default-features = false, features = ["hub", "trainer", "ane"] }
+```
 
+You can also depend directly on individual components.
+
+```toml
+[dependencies]
 # Embedded HTTP server with multi-LoRA & Ollama API
 pmetal-serve = { version = "0.14", default-features = false }
 
@@ -25,7 +35,7 @@ pmetal-speech = "0.14"
 # Image, GIF & video super-resolution + FLUX diffusion primitives
 pmetal-image = "0.14"
 
-# Job specs & supervised subprocess runner only (zero MLX/Metal dependency!)
+# Job specs & supervised subprocess runner only (no MLX or Metal dependency)
 pmetal-core = "0.14"
 pmetal-supervisor = "0.14"
 ```
@@ -38,7 +48,7 @@ pmetal-supervisor = "0.14"
 | Hub search, download & device fit | `pmetal-hub`, `pmetal-metal` | No | No |
 | GGUF reading, writing & quantization | `pmetal-gguf` | No | No |
 | Text & vision inference | `pmetal` (`default-features = false, features = ["hub", "data", "models"]`) | Yes | No |
-| Ultra-lean compiled native inference | `pmetal` (`default-features = false, features = ["native-only"]`) | Yes | No |
+| Compiled native inference | `pmetal` (`default-features = false, features = ["native-only"]`) | Yes | No |
 | Tokenizer / templates without Arrow/Parquet | `pmetal-data` (`default-features = false, features = ["runtime"]`) | Yes | No |
 | Embedded HTTP server (OpenAI/Anthropic/Ollama/Audio) | `pmetal-serve` (`default-features = false` or default with `distributed`) | Yes | Only with `distributed` |
 | SFT / LoRA / GRPO / DPO / Distillation | `pmetal` (`default-features = false, features = ["hub", "trainer", "ane"]`) | Yes | No |

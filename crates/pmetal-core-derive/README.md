@@ -1,7 +1,6 @@
 # pmetal-core-derive
 
-Procedural derive macros behind PMetal's job specs (`#[derive(JobSpec)]`) and
-`#[non_exhaustive]` configuration builders (`#[derive(ConfigBuilder)]`).
+Derive job metadata and validation with `#[derive(JobSpec)]` and generate builders for `#[non_exhaustive]` configuration types with `#[derive(ConfigBuilder)]`.
 
 ## Overview
 

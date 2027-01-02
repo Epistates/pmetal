@@ -2,7 +2,9 @@
 
 Fine-tune a model with LoRA, QLoRA or DoRA using supervised fine-tuning (SFT).
 
-Supports SFT on any supported architecture with automatic hardware detection and kernel tuning. The adapter is written to the output directory in the layout `peft` reads.
+Check [architecture support](../models/supported.md) for the intended training method and weight format. PMetal detects the hardware, selects kernels, and writes adapters in the PEFT layout.
+
+For a repeatable run, record the base revision, dataset split, seed, and configuration. Set `--eval-dataset` and `--eval-steps` to track held-out loss, and `--save-steps` to control how much work a restart might repeat.
 
 Ctrl-C (SIGINT) or SIGTERM finishes the step in flight, saves the adapter and exits with status 130; `--resume` continues from the latest checkpoint. `--log-events <file>` (a global option, given before or after the command) writes the run's events as JSONL, which is how the TUI, the desktop app and the Python bindings follow a run. The option is available on every training command (`train`, `distill`, `grpo`, `rlkd`, `preference`, `pretrain`, `embed-train`, `train-mtp`, `train-draft`, `train-diffusion`, `train-tts` and `train-asr`); a command that is not a training run refuses it.
 

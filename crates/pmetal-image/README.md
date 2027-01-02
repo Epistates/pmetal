@@ -1,6 +1,6 @@
 # pmetal-image
 
-Apple Silicon image and video super-resolution and latent diffusion pipelines backed by MLX and custom Metal kernels.
+Run image and video super-resolution and latent diffusion pipelines on Apple Silicon using MLX and custom Metal kernels.
 
 ## Capabilities
 

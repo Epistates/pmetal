@@ -1,16 +1,10 @@
 # pmetal-core
 
-Configuration, job specs, events and shared types for the PMetal framework.
+Shared configuration, job specifications, validation, and event types for PMetal applications and services.
 
 ## Overview
 
-Every other crate in the workspace speaks this one's types: the sections of a
-training config file, the job specs the CLI, TUI, GUI, MCP server and Python
-bindings all build jobs from, the events a job streams back, and the learning
-rate schedules, model-fit estimation, and restricted PyTorch checkpoint
-reading. It depends on no other workspace crate except its derive macro crate,
-`pmetal-core-derive`, re-exporting both `#[derive(JobSpec)]` and
-`#[derive(ConfigBuilder)]`.
+The CLI, desktop app, terminal UI, MCP server, and Python bindings share job definitions and event formats. The crate also provides learning rate schedules, model memory estimates, and restricted PyTorch checkpoint loading. Its only workspace dependency is `pmetal-core-derive`, which supplies the re-exported `JobSpec` and `ConfigBuilder` macros.
 
 ## Features
 

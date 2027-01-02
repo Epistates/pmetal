@@ -1,6 +1,6 @@
 # pmetal-ffi
 
-Standalone, versioned C99 ABI (`0.2.0`) and SwiftPM wrapper (`PMetalKit`) for PMetal.
+Embed PMetal in C and Swift applications through the versioned C99 ABI (`0.2.0`) or the SwiftPM package `PMetalKit`. Both interfaces support streaming inference and cancellation.
 
 This crate is intentionally excluded from the root Cargo workspace (like
 `crates/pmetal-gui/src-tauri` and `fuzz/`) so the root lockfile, publish order,
@@ -75,7 +75,7 @@ int main(void) {
     }
 
     pmetal_status_t st = pmetal_session_generate(
-        session, "Hello", &opts, &cancel, on_token, NULL, err, sizeof(err)
+        session, "Summarize: Deployment paused after the error rate rose.", &opts, &cancel, on_token, NULL, err, sizeof(err)
     );
     if (st != PMETAL_OK) {
         fprintf(stderr, "status: %s (%s)\n", pmetal_status_str(st), err);
@@ -107,7 +107,7 @@ defer {
 
 var opts = GenerateOptions()
 opts.maxTokens = 128
-for try await chunk in session.generate(prompt: "Hello", options: opts) {
+for try await chunk in session.generate(prompt: "Summarize: Deployment paused after the error rate rose.", options: opts) {
     print(chunk, terminator: "")
 }
 ```

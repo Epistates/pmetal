@@ -49,7 +49,7 @@ async fn direct_generate() -> Result<(), Box<dyn std::error::Error>> {
     let model_dir = resolve_model_path("Qwen/Qwen3-0.6B", None, None).await?;
     let tokenizer = Tokenizer::from_model_dir(&model_dir)?;
     let template = detect_chat_template(&model_dir, "Qwen/Qwen3-0.6B");
-    let prompt = template.apply(&[Message::user("What is 2+2?")]).text;
+    let prompt = template.apply(&[Message::user("Extract the order ID from: Refund requested for order PO-417.")]).text;
     let input_ids = tokenizer.encode(&prompt)?;
 
     let mut model = DynamicModel::load(&model_dir)?;

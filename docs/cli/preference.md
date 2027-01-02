@@ -69,13 +69,13 @@ Each step logs the loss, the mean implicit reward of chosen and rejected complet
 
 ## Data
 
-Rows come from JSONL, a JSON array, Parquet, or a Hugging Face dataset ID.
+Load preference data from JSONL, a JSON array, Parquet, or a Hugging Face dataset ID. These examples encode routing decisions in four alternative formats. Use one format per dataset.
 
 ```json
-{"prompt": "What is 2 + 2?", "chosen": "4.", "rejected": "5."}
-{"prompt": [{"role": "user", "content": "What is 2 + 2?"}], "chosen": [{"role": "assistant", "content": "4."}], "rejected": [{"role": "assistant", "content": "5."}]}
-{"chosen": [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "Hello!"}], "rejected": [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "Go away."}]}
-{"prompt": "What is 2 + 2?", "completion": "4.", "label": true}
+{"prompt": "Route: My invoice is incorrect.", "chosen": "BILLING", "rejected": "DELIVERY"}
+{"prompt": [{"role": "user", "content": "Route: My invoice is incorrect."}], "chosen": [{"role": "assistant", "content": "BILLING"}], "rejected": [{"role": "assistant", "content": "DELIVERY"}]}
+{"chosen": [{"role": "user", "content": "Route: My sign-in link expired."}, {"role": "assistant", "content": "ACCESS"}], "rejected": [{"role": "user", "content": "Route: My sign-in link expired."}, {"role": "assistant", "content": "BILLING"}]}
+{"prompt": "Route: My invoice is incorrect.", "completion": "BILLING", "label": true}
 ```
 
 The last shape is KTO's. KTO also reads paired rows, taking the chosen completion as desirable and the rejected one as undesirable. Prompts go through the model's chat template, as `pmetal train` renders them, so the completion is the assistant's turn including its end-of-turn token. Prompts longer than `--max-prompt-length` keep their last tokens; sequences longer than `--max-length` are cut at the end.
@@ -96,7 +96,7 @@ pmetal dpo --model Qwen/Qwen3-0.6B --dataset pairs.jsonl --label-smoothing 0.1
 pmetal preference --model Qwen/Qwen3-0.6B --dataset feedback.jsonl --loss kto --batch-size 4
 
 # Use the trained adapter
-pmetal infer --model Qwen/Qwen3-0.6B --lora ./output/preference --chat --prompt "What is 2 + 2?"
+pmetal infer --model Qwen/Qwen3-0.6B --lora ./output/preference --chat --prompt "Route: My invoice is incorrect."
 ```
 
 ## Full-parameter preference tuning

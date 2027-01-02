@@ -102,7 +102,7 @@ Images and videos run on the native engine only: they cannot be combined with `-
 
 ```bash
 # Simple generation
-pmetal infer --model Qwen/Qwen3-0.6B --prompt "What is 2+2?"
+pmetal infer --model Qwen/Qwen3-0.6B --prompt "Extract the order ID from: Refund requested for order PO-417."
 
 # Chat template, a LoRA adapter trained with `pmetal train`
 pmetal infer \
@@ -330,9 +330,9 @@ that cannot keep a quantized checkpoint packed (for example Mllama) logs what it
 ```json
 [
   {"role": "system", "content": "Be brief."},
-  {"role": "user", "content": "Capital of France?"},
-  {"role": "assistant", "content": "Paris."},
-  {"role": "user", "content": "And of Italy?"}
+  {"role": "user", "content": "What does HTTP 429 indicate?"},
+  {"role": "assistant", "content": "Too many requests."},
+  {"role": "user", "content": "How should a client handle Retry-After?"}
 ]
 ```
 
@@ -490,7 +490,7 @@ With `--chat` (or an instruct model, or `--tools`), PMetal wraps the prompt in t
 
 ```bash
 pmetal infer --model Qwen/Qwen3-0.6B --chat --system "Answer in one sentence." \
-  --prompt "What is quantum entanglement?"
+  --prompt "How does gradient checkpointing affect peak memory?"
 ```
 
 ## Tool Use

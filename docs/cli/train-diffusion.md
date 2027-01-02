@@ -53,7 +53,7 @@ pmetal train-diffusion \
 A dataset row:
 
 ```json
-{"prompt": "What is the capital of France?", "response": "Paris."}
+{"prompt": "Route: The invoice amount is incorrect.", "response": "BILLING"}
 ```
 
 ## See Also

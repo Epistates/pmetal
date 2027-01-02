@@ -116,7 +116,7 @@ pmetal distill \
   --loss-type jsd_skewed --on-policy 0.5
 
 # Use the distilled student
-pmetal infer --model Qwen/Qwen3-0.6B --lora ./output/distilled --prompt "Hello"
+pmetal infer --model Qwen/Qwen3-0.6B --lora ./output/distilled --prompt "Summarize: Deployment paused after the error rate rose."
 ```
 
 ## See Also

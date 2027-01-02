@@ -1,0 +1,36 @@
+{"messages":[{"role":"user","content":"Route: Please refund my subscription."},{"role":"assistant","content":"BILLING"}]}
+{"messages":[{"role":"user","content":"Route: I cannot log in."},{"role":"assistant","content":"ACCESS"}]}
+{"messages":[{"role":"user","content":"Route: Where is my parcel?"},{"role":"assistant","content":"DELIVERY"}]}
+{"messages":[{"role":"user","content":"Route: Why was my card billed again?"},{"role":"assistant","content":"BILLING"}]}
+{"messages":[{"role":"user","content":"Route: I lost my password."},{"role":"assistant","content":"ACCESS"}]}
+{"messages":[{"role":"user","content":"Route: Please update the shipping address."},{"role":"assistant","content":"DELIVERY"}]}
+{"messages":[{"role":"user","content":"Route: There are two payments for one order."},{"role":"assistant","content":"BILLING"}]}
+{"messages":[{"role":"user","content":"Route: My account is locked."},{"role":"assistant","content":"ACCESS"}]}
+{"messages":[{"role":"user","content":"Route: My order arrived damaged."},{"role":"assistant","content":"DELIVERY"}]}
+{"messages":[{"role":"user","content":"Route: I need an invoice."},{"role":"assistant","content":"BILLING"}]}
+{"messages":[{"role":"user","content":"Route: My sign-in link expired."},{"role":"assistant","content":"ACCESS"}]}
+{"messages":[{"role":"user","content":"Route: The tracking link is broken."},{"role":"assistant","content":"DELIVERY"}]}
+{"messages":[{"role":"user","content":"Route: The annual fee is wrong."},{"role":"assistant","content":"BILLING"}]}
+{"messages":[{"role":"user","content":"Route: Help me reset my password."},{"role":"assistant","content":"ACCESS"}]}
+{"messages":[{"role":"user","content":"Route: When will my package arrive?"},{"role":"assistant","content":"DELIVERY"}]}
+{"messages":[{"role":"user","content":"Route: My credit card was declined."},{"role":"assistant","content":"BILLING"}]}
+{"messages":[{"role":"user","content":"Route: The login page is blank."},{"role":"assistant","content":"ACCESS"}]}
+{"messages":[{"role":"user","content":"Route: My order was never delivered."},{"role":"assistant","content":"DELIVERY"}]}
+{"messages":[{"role":"user","content":"Route: I paid for the same item twice."},{"role":"assistant","content":"BILLING"}]}
+{"messages":[{"role":"user","content":"Route: My authentication code never came."},{"role":"assistant","content":"ACCESS"}]}
+{"messages":[{"role":"user","content":"Route: I need a new tracking number."},{"role":"assistant","content":"DELIVERY"}]}
+{"messages":[{"role":"user","content":"Route: This invoice shows the wrong currency."},{"role":"assistant","content":"BILLING"}]}
+{"messages":[{"role":"user","content":"Route: I forgot my username."},{"role":"assistant","content":"ACCESS"}]}
+{"messages":[{"role":"user","content":"Route: My shipment is stuck."},{"role":"assistant","content":"DELIVERY"}]}
+{"messages":[{"role":"user","content":"Route: My discount is missing."},{"role":"assistant","content":"BILLING"}]}
+{"messages":[{"role":"user","content":"Route: My password reset failed."},{"role":"assistant","content":"ACCESS"}]}
+{"messages":[{"role":"user","content":"Route: Can you expedite shipping?"},{"role":"assistant","content":"DELIVERY"}]}
+{"messages":[{"role":"user","content":"Route: Can I update my payment details?"},{"role":"assistant","content":"BILLING"}]}
+{"messages":[{"role":"user","content":"Route: I lost access to my account."},{"role":"assistant","content":"ACCESS"}]}
+{"messages":[{"role":"user","content":"Route: My parcel went to the wrong house."},{"role":"assistant","content":"DELIVERY"}]}
+{"messages":[{"role":"user","content":"Route: I still have no refund."},{"role":"assistant","content":"BILLING"}]}
+{"messages":[{"role":"user","content":"Route: My login code expired."},{"role":"assistant","content":"ACCESS"}]}
+{"messages":[{"role":"user","content":"Route: My package is late."},{"role":"assistant","content":"DELIVERY"}]}
+{"messages":[{"role":"user","content":"Route: I see a duplicate charge on my card."},{"role":"assistant","content":"BILLING"}]}
+{"messages":[{"role":"user","content":"Route: I get an error when signing in."},{"role":"assistant","content":"ACCESS"}]}
+{"messages":[{"role":"user","content":"Route: When will this ship?"},{"role":"assistant","content":"DELIVERY"}]}

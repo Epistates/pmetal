@@ -1,16 +1,12 @@
-# The command line
+# PMetal CLI architecture
 
-`cli/mod.rs` holds the `clap` tree (`Cli`, `Commands`); each subcommand's
-arguments live in a module of this directory. Every command that runs a job is
-the same three steps:
+`cli/mod.rs` defines the `clap` command tree (`Cli`, `Commands`). Each subcommand has an argument module in this directory. Job commands convert parsed arguments into a shared specification, normalize the configuration, and dispatch the job.
 
 ```text
 argv --clap--> XxxArgs --From--> pmetal_core::jobs::XxxSpec --normalize--> run(spec)
 ```
 
-The spec is the single description of the job. The CLI, the TUI, the GUI, the
-MCP server and the Python bindings all build the same spec, so a default, a
-range or an option list lives once, in `pmetal-core/src/jobs/`.
+The CLI, terminal UI, desktop app, MCP server, and Python bindings share the job specifications in `pmetal-core/src/jobs/`. Define defaults, ranges, and allowed values there to keep integrations consistent.
 
 ## Adding or changing a flag
 

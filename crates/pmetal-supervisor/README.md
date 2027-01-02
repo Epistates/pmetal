@@ -1,14 +1,10 @@
 # pmetal-supervisor
 
-Runs `pmetal` subcommands as supervised child processes: the one place PMetal
-jobs are spawned, watched and stopped.
+Manage the lifecycle of PMetal subprocesses, including process groups, log capture, cancellation, and optional job history.
 
 ## Overview
 
-The terminal UI, the MCP server and the desktop app all start long jobs
-(training, quantization, a server) as `pmetal <subcommand> <argv...>` children.
-They used to do it each their own way, and only one of them killed a job's whole
-process group. This crate does it once, so all of them behave the same:
+The terminal UI, MCP server, and desktop application use the supervisor to launch training, quantization, and serving jobs. Each client applies the same rules for process termination and output handling.
 
 - **Process groups.** A job leads its own group. Stopping it signals the group
   (SIGTERM, then SIGKILL after a grace period), so the helpers it spawned go

@@ -4,10 +4,24 @@ permissions:
   contents: read
 
 on:
+  # Keep these workflows optional in branch protection. A filtered
+  # workflow cannot report a required check on a docs-only pull request.
   push:
     branches: [main]
+    paths-ignore:
+      - '**/*.md'
+      - 'docs/**'
+      - 'public/**/*.mp4'
+      - 'public/**/*.webp'
+      - 'public/**/*.png'
   pull_request:
     branches: [main]
+    paths-ignore:
+      - '**/*.md'
+      - 'docs/**'
+      - 'public/**/*.mp4'
+      - 'public/**/*.webp'
+      - 'public/**/*.png'
   schedule:
     # Weekly scheduled macOS export interop (PEFT + llama.cpp) verification.
     - cron: '17 6 * * 0'
@@ -29,10 +43,8 @@ env:
   PMETAL_MLX_PREFIX: ${{ github.workspace }}/.mlx-cache
 
 jobs:
-  # A workflow skipped by a path filter leaves its required checks pending,
-  # while a job skipped by `if` reports success, so the jobs decide. They run
-  # unless `changes` says `false`: if it failed, there is no answer, and no answer
-  # must not skip them.
+  # For mixed changes, run only affected jobs. If classification fails,
+  # fall back to running the checks.
   changes:
     name: Changes
     runs-on: ubuntu-latest

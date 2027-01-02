@@ -1,6 +1,6 @@
 # pmetal-video
 
-Native Apple Silicon video generation on MLX for **Wan2.1 / Wan2.2** (`TI2V-5B`, dual-expert MoE `T2V-A14B` / `I2V-A14B`) and **Lightricks LTX-Video** (`LtxVideoPipeline`, exposed on the CLI as `pmetal video`).
+Generate video on Apple Silicon with MLX using Wan2.1, Wan2.2, or Lightricks LTX-Video. The `pmetal video` command exposes these pipelines, including Wan TI2V-5B and dual-expert MoE T2V-A14B and I2V-A14B.
 
 ## Supported Families
 

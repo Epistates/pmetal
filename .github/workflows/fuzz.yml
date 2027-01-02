@@ -4,10 +4,24 @@ permissions:
   contents: read
 
 on:
+  # Keep these workflows optional in branch protection. A filtered
+  # workflow cannot report a required check on a docs-only pull request.
   push:
-    branches: ["main"]
+    branches: [main]
+    paths-ignore:
+      - '**/*.md'
+      - 'docs/**'
+      - 'public/**/*.mp4'
+      - 'public/**/*.webp'
+      - 'public/**/*.png'
   pull_request:
-    branches: ["main"]
+    branches: [main]
+    paths-ignore:
+      - '**/*.md'
+      - 'docs/**'
+      - 'public/**/*.mp4'
+      - 'public/**/*.webp'
+      - 'public/**/*.png'
   schedule:
     # Nightly 30-minute fuzzing campaign (3 minutes x 10 targets).
     - cron: '23 3 * * *'

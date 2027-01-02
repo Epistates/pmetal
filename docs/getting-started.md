@@ -1,6 +1,6 @@
 # Getting Started
 
-Install PMetal, fine-tune a model, run it and serve it.
+Train a LoRA adapter on your organization’s data, evaluate it against the base model, and serve both through a local HTTP endpoint. This workflow runs entirely on premises with a staged checkpoint.
 
 PMetal trains and runs language models on the GPU and Neural Engine of an Apple Silicon Mac. The same job specifications drive a command line, a terminal UI, a desktop app, an MCP server, Python bindings and a Rust SDK.
 
@@ -11,7 +11,7 @@ PMetal trains and runs language models on the GPU and Neural Engine of an Apple 
 For building from source (`cargo install`, `brew install` and the repository), also:
 - **Xcode Command Line Tools**: `xcode-select --install`
 - **Rust 1.95+** via [rustup](https://rustup.rs/)
-- **Metal Toolchain**: `xcodebuild -downloadComponent MetalToolchain`
+- **Metal Toolchain** for GPU shader compilation. See the [build requirements](installation.md#requirements).
 - **CMake**: `brew install cmake`
 
 ## Quick Install
@@ -28,52 +28,59 @@ A prebuilt binary and the desktop app are on the [Releases](https://github.com/E
 
 ## Your First Training Run
 
-Fine-tune a model with LoRA in one command:
+Use a dedicated working directory with a complete local checkpoint in `./base`, reviewed training records in `train.jsonl`, and a held-out prompt in `request.txt`. See [dataset formats](training/overview.md#dataset-formats) or the [reference run with synthetic data](https://github.com/Epistates/pmetal/blob/main/examples/showcases.md#local-training-reference).
+
+Model IDs can trigger downloads from Hugging Face. To work offline, stage the model weights, tokenizer, and configuration first. The environment variable below applies to Hub access. Keep integrations and any distributed workers within your organization’s network.
 
 ```bash
-pmetal train \
-  --model Qwen/Qwen3-0.6B \
-  --dataset train.jsonl \
-  --output ./output \
-  --lora-r 16 --batch-size 4 --learning-rate 2e-4
+export HF_HUB_OFFLINE=1
+pmetal dataset validate --path train.jsonl
+pmetal train --model ./base --dataset train.jsonl --output adapter \
+  --log-metrics metrics.jsonl
 ```
 
-PMetal downloads the model from the Hugging Face Hub on first use and detects your chip. The adapter is written to `./output` as `adapter_model.safetensors` and `adapter_config.json`, the layout PEFT reads. Training data is JSONL (or JSON, Parquet, Arrow, CSV) in any of the [formats](/training/overview/#dataset-formats) PMetal detects from the columns.
+As soon as the metrics file exists, run `pmetal dashboard --metrics-file adapter/metrics.jsonl` in a second terminal to inspect learning rate, loss, and throughput.
+
+Keep `adapter_model.safetensors`, `adapter_config.json`, and `run_manifest.json` together under `adapter/`. Record the dataset version alongside the run. Configure [checkpoint intervals and evaluation](cli/train.md) to match your recovery and validation requirements.
 
 ## Run Inference
 
-Chat with your fine-tuned model:
-
 ```bash
-pmetal infer \
-  --model Qwen/Qwen3-0.6B \
-  --lora ./output/adapter_model.safetensors \
-  --prompt "Explain quantum entanglement" \
-  --chat
+pmetal infer --model ./base --lora adapter/adapter_model.safetensors \
+  --prompt "$(cat request.txt)" --chat --temperature 0 --json
 ```
 
-Thinking models show their reasoning; `--hide-thinking` hides it and `--no-thinking` turns it off.
+Compare the `text` field with the response when you omit @--lora`. Before release, [evaluate](cli/eval.md) a held-out set against the same baseline and decoding settings.
 
 ## Serve a model
 
 ```bash
-pmetal serve --model Qwen/Qwen3-0.6B --port 8080
-curl http://127.0.0.1:8080/v1/chat/completions \
-  -H 'Content-Type: application/json' \
-  -d '{"model": "Qwen/Qwen3-0.6B", "messages": [{"role": "user", "content": "Hello"}]}'
+pmetal serve --model ./base --adapter internal=adapter/adapter_model.safetensors \
+  --host 127.0.0.1 --port 8080
 ```
 
-The server speaks the OpenAI Chat Completions, Completions, Responses (HTTP SSE + WebSocket), Embeddings, Rerank (`/v1/rerank`), Audio (Speech, Transcriptions, Music), Images (`generations`, `edits`, `upscale`), and Video (`generations`) APIs, the Anthropic Messages API, `/v1/systemone` for Clef decision models, native Ollama (`/api/*`), and an embedded `/admin` control plane — with zero-mutation batched multi-LoRA (`/v1/adapters`) and incremental tool-call streaming, listening on loopback by default.
+In another terminal, run `curl -fsS http://127.0.0.1:8080/v1/models` and wait for `internal` to appear. The base model can appear before the adapter is ready. Use `jq` to encode the contents of `request.txt` as JSON.
+
+```bash
+jq -n --rawfile input request.txt \
+  '{model:"internal",temperature:0,messages:[{role:"user",content:$input}]}' |
+  curl -fsS http://127.0.0.1:8080/v1/chat/completions \
+    -H 'Content-Type: application/json' --data-binary @-
+```
+
+Inspect `choices[0].message.content`. To compare the base response, repeat the request with the base model ID from `/v1/models`.
+
+The server binds to loopback by default. Review [server options](cli/serve.md#options) before enabling network access. Monitor requests with [`pmetal top`](cli/top.md) and stop the server with **Ctrl+C**.
 
 ## Use the SDK
 
-Integrate PMetal into your own Rust applications:
+The Rust and Python examples below start independent training jobs using the same input file. They use SDK defaults for settings omitted from the examples.
 
 ```rust
 use pmetal::trainer::orchestrator::{TrainingJobConfig, run_training};
 
 let config = TrainingJobConfig::builder()
-    .model_id("Qwen/Qwen3-0.6B")
+    .model_id("./base")
     .dataset("train.jsonl")
     .output_dir("./output")
     .build();
@@ -82,13 +89,13 @@ let result = run_training(config, None, Vec::new()).await?;
 println!("final loss {:.4}", result.final_loss);
 ```
 
-Or from Python:
+The Python SDK exposes the same training configuration through keyword arguments.
 
 ```python
 import pmetal
 
 result = pmetal.finetune(
-    "Qwen/Qwen3-0.6B",
+    "./base",
     "train.jsonl",
     lora_r=16,
     learning_rate=2e-4,

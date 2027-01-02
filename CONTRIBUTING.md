@@ -104,6 +104,10 @@ A command's fields, defaults, ranges and checks live in its job spec under `crat
 
 ### Documentation
 
+Write for engineers evaluating, integrating, and operating PMetal. Open each crate README with the task it handles and where it fits in the application. Explain the inputs, outputs, supported configurations, and failure modes that affect an integration.
+
+Use realistic workloads in examples. Keep small fixtures reproducible, state their purpose, and distinguish an integration check from a quality or capacity measurement. Report the hardware, checkpoint, precision, and workload with performance results. Label estimates and experimental features explicitly.
+
 - Document all public APIs with doc comments
 - Include examples in doc comments where helpful
 - Update `README.md` and `docs/` for user-facing changes

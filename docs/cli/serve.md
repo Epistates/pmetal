@@ -1,11 +1,13 @@
 # pmetal serve
 
+Serve inference requests over HTTP and WebSocket with OpenAI, Anthropic Messages, and Ollama clients. The release CLI and Homebrew build include the server.
+
 For text-only serving from source, use
 `cargo build -p pmetal --release --no-default-features --features serve`.
 Add the corresponding `speech`, `image`, `music`, `video` or `distributed`
 features for optional endpoints. The `product` bundle enables all five.
 
-Start an HTTP inference server with OpenAI- and Anthropic-compatible APIs. The prebuilt release binary and the Homebrew formula include this command; a build from source needs the `serve` feature (see the note at the end of this page).
+**Readiness.** A successful `/health` response means the process is listening. Cached model IDs can appear in `/v1/models` before loading finishes. For a named adapter, wait for the adapter ID, then send a representative inference request and validate its response before routing traffic.
 
 The server always decodes on the shared model, not on an architecture's own engine as [`pmetal infer`](/cli/infer/#which-engine-decodes) does for the architectures that have one. Greedy output is the same except where two tokens are within bf16 rounding of each other, and the shared model decodes at 60% to 100% of the engines' speed (the low end is Qwen3.5).
 
@@ -264,7 +266,7 @@ not apply. See [pmetal decide](/cli/decide/) for the request and response bodies
 ```bash
 curl http://localhost:8080/v1/chat/completions \
   -H "Content-Type: application/json" \
-  -d '{"model": "Qwen/Qwen3-0.6B", "messages": [{"role": "user", "content": "Hello"}]}'
+  -d '{"model": "Qwen/Qwen3-0.6B", "messages": [{"role": "user", "content": "Summarize: Deployment paused after the error rate rose."}]}'
 ```
 
 ### Slow streaming clients
@@ -385,7 +387,7 @@ curl http://localhost:8080/v1/chat/completions \
   -H "Content-Type: application/json" \
   -d '{"model": "Qwen/Qwen3.8-27B", "reasoning_effort": "low",
        "chat_template_kwargs": {"preserve_thinking": false},
-       "messages": [{"role": "user", "content": "Hello"}]}'
+       "messages": [{"role": "user", "content": "Summarize: Deployment paused after the error rate rose."}]}'
 ```
 
 For multi-turn conversations, send an assistant turn's thinking back as

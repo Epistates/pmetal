@@ -1,10 +1,10 @@
 # pmetal-models
 
-LLM architecture implementations with dynamic dispatch.
+Load model architectures from checkpoint configuration and dispatch inference through a shared Rust interface.
 
 ## Overview
 
-This crate provides implementations of popular LLM architectures optimized for Apple Silicon. It includes a dynamic dispatch system that automatically detects and loads models based on their configuration.
+The loader reads the architecture from the model configuration and selects an implementation at runtime. Check support for inference, fine-tuning, and quantized weights separately when selecting a checkpoint.
 
 It sits between the runtime and the training and serving crates: it builds on
 `pmetal-runtime`, `pmetal-native-models`, `pmetal-core`, `pmetal-data`,
@@ -53,8 +53,7 @@ pmetal-models = "0.14"
 
 ## Usage
 
-A generation loop needs only a function from token ids to logits, so it runs without weights.
-This toy "model" always predicts the next id:
+The following deterministic test isolates the generation loop from checkpoint loading. The logits function predicts the next token ID, which makes the output reproducible without downloading weights.
 
 ```rust
 use pmetal_models::{GenerationConfig, generate};

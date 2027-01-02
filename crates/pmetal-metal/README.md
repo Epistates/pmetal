@@ -1,6 +1,6 @@
 # pmetal-metal
 
-Metal GPU kernels and direct Apple Neural Engine programming for Apple Silicon.
+Metal compute kernels and Apple Neural Engine interfaces for PMetal on Apple Silicon.
 
 ## Overview
 

@@ -1,8 +1,6 @@
 # pmetal-vocoder
 
-BigVGAN neural vocoder for Apple Silicon: mel spectrogram to waveform, with the
-released checkpoints loading as they are, and the training recipe to fine-tune
-them.
+Convert mel spectrograms to waveforms with BigVGAN on Apple Silicon. Load released checkpoints for inference or fine-tune them with the included training recipe.
 
 ## Overview
 
@@ -188,7 +186,7 @@ Layers are channels-last (`[batch, time, channels]`), MLX's native layout;
 
 `BigVGAN::prepare_for_inference` (called by `from_dir` and `from_pretrained`)
 folds weight normalisation into the weights and runs each anti-aliased
-activation as one fused Metal kernel instead of about twenty tiny ones.
+activation as one fused Metal kernel instead of approximately twenty separate kernel dispatches.
 Provisional numbers on an M4 Max with other work loading the machine, random
 weights, best of three:
 

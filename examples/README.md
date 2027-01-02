@@ -1,8 +1,10 @@
 # PMetal Examples
 
+[Watch ten short demos and try the commands](showcases.md) for training, serving, speech, search, coding, export, and cluster planning.
+
 This directory contains runnable shell examples and small sample datasets for common PMetal workflows. All scripts use `./target/release/pmetal` by default; override `PMETAL_BIN` to point at another binary (an installed `pmetal` works too). Each is a thin wrapper around one `pmetal` command: see the [CLI reference](../docs/cli/train.md) for every option.
 
-The scripts use small models (`Qwen/Qwen3-0.6B`), which are downloaded to the Hugging Face cache on first use.
+The examples use reference checkpoints to keep the runs reproducible. PMetal downloads missing weights to the Hugging Face cache on first use. Check each script for its model, input format, and output directory.
 
 ## Examples
 
@@ -28,6 +30,7 @@ The prebuilt release binary and the Homebrew formula include `serve`. A binary b
 
 ### Data Preparation
 
+- [`tickets.jsonl`](tickets.jsonl) - Synthetic support routing dataset for the [LoRA workflow](../README.md#train-on-your-own-data)
 - `sample_dataset.jsonl` - Example training data in three row layouts
 - `sample_corpus.jsonl` - Example text corpus for tokenizer sharding
 - `tokenize_corpus.sh` - Tokenize a JSONL corpus into PMetal shards

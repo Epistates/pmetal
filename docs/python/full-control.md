@@ -127,11 +127,11 @@ result = job.wait()        # JobFailedError if the command fails; job.cancel() t
 `pmetal train` finishes its step and saves the adapter first. The command line is found from `cli=`,
 then `PMETAL_BIN`, then the copy shipped in the package, then `PATH`.
 
-## Unsloth / TRL Facade
+## Model and trainer interfaces
 
 `FastLanguageModel`, `FastVisionModel`, `FastModel`, `SFTConfig`, `SFTTrainer`, `GRPOConfig`,
-`GRPOTrainer`, and `get_chat_template` wrap the same Rust specs and native engines with an
-Unsloth/TRL-compatible API:
+`GRPOTrainer`, and `get_chat_template` expose the native execution engines through Python.
+The following example loads quantized weights and configures a rank-stabilized adapter.
 
 ```python
 from pmetal import FastLanguageModel, SFTConfig, SFTTrainer
@@ -160,18 +160,18 @@ ban_id = tokenizer.encode("ban")[0]
 
 model = pmetal.Model.load("Qwen/Qwen3-0.6B")
 output = model.generate(
-    "Hello world",
+    "Invoice processing completed",
     temperature=0.7,
     seed=42,
     logit_bias={ban_id: -100.0},
 )
 # Token-by-token streaming iterator (TextStream)
-for chunk in model.stream("Hello world", max_tokens=64):
+for chunk in model.stream("Invoice processing completed", max_tokens=64):
     print(chunk, end="", flush=True)
 
 # One-shot inference returning InferResult (text, num_generated, generation_seconds,
 # stopped_by_token, stopped_by_length)
-res = pmetal.infer_with_metrics("Qwen/Qwen3-0.6B", "What is 2+2?", chat=True)
+res = pmetal.infer_with_metrics("Qwen/Qwen3-0.6B", "Extract the order ID from: Refund requested for order PO-417.", chat=True)
 ```
 
 `Model` keeps its weights on a thread of its own: it is safe to share between threads, generation
@@ -218,7 +218,7 @@ still maintain separate MLX Metal buffer caches against macOS's wired memory lim
 
 ```python
 tokenizer = pmetal.Tokenizer.from_pretrained("Qwen/Qwen3-0.6B")
-ids = tokenizer.encode("Hello world")
+ids = tokenizer.encode("Invoice processing completed")
 text = tokenizer.decode(ids)
 ```
 

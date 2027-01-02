@@ -1,6 +1,6 @@
 # pmetal-speech
 
-Speech for [PMetal](https://github.com/epistates/pmetal) on Apple Silicon.
+Integrate speech recognition, word alignment, synthesis, and speech model fine-tuning into [PMetal](https://github.com/epistates/pmetal) workflows on Apple Silicon.
 
 - **Text to speech**: **Qwen3-TTS** (CustomVoice, VoiceDesign, Base voice cloning via `clone_voice_with_transcript`, `synthesize_batch`, 12 Hz codec streaming) and **Kokoro-82M** (`KokoroTts`, StyleTTS2 + iSTFTNet with named voice packs).
 - **Speech to text & alignment**: unified `SpeechRecognizer` / `detect_asr_kind` dispatcher across **Qwen3-ASR** (streaming, batched, Qwen3-ForcedAligner word timings), **Cohere Transcribe 2.0** (`CohereAsr`, 14 languages, verbatim/clean, 80 ms CTC / 10 ms boundary alignment heads, `tokenizers 1.0`), **OpenAI Whisper** (`WhisperAsr`, 30 s windowing, DTW word timestamps), and **Fish Audio Realtime1-Mini-Thinker** (`FishOmniThinker`, causal audio encoder + Qwen3.5 thinker + tool calls).
@@ -34,7 +34,7 @@ use std::ops::ControlFlow;
 fn main() -> pmetal_speech::Result<()> {
     let mut tts = Qwen3Tts::from_dir("Qwen3-TTS-12Hz-1.7B-CustomVoice".as_ref())?;
     let request = SpeechRequest {
-        text: "Hello from PMetal.",
+        text: "The training checkpoint is ready for evaluation.",
         voice: Voice::Speaker("ryan"),
         language: "english",
         delivery: Some("warm and unhurried"),

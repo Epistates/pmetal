@@ -85,9 +85,14 @@ Every metric comes with its standard error (the sample standard deviation over â
 One JSON object per line. A question is `question` (or `prompt`, `input`, `query`, `context`).
 
 ```json
-{"question": "What is the capital of France?", "answer": "Paris"}
-{"question": "Name a primary colour.", "answer": ["red", "blue", "yellow"]}
-{"question": "Which is a mammal?", "choices": ["trout", "whale", "heron"], "answer": 1}
+{"question": "Extract the order ID from: Refund for order PO-417.", "answer": "PO-417"}
+{"question": "Which HTTP status signals rate limiting?", "answer": ["429", "429 Too Many Requests"]}
+```
+
+Use a separate file for multiple-choice evaluation.
+
+```json
+{"question": "Route: The invoice amount is incorrect.", "choices": ["ACCESS", "BILLING", "DELIVERY"], "answer": 1}
 ```
 
 A row with `choices` is multiple choice: `answer` is the choice's index, its letter (`"B"`) or its

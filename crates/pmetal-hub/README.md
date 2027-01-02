@@ -1,6 +1,6 @@
 # pmetal-hub
 
-HuggingFace Hub integration for PMetal: download, verify, search, size for this Mac, and publish.
+Resolve Hugging Face Hub revisions, estimate device memory requirements, download and verify checkpoint files, and publish model artifacts.
 
 ## Overview
 

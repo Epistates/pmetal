@@ -1,8 +1,6 @@
 # Supported Models
 
-Model-family support status for inference, embeddings, LoRA/QLoRA training, and direct architecture modules in PMetal.
-
-PMetal supports a wide range of model architectures. Models are loaded from HuggingFace Hub or local safetensors with automatic architecture detection.
+Select a checkpoint by workload, architecture, and weight format. Verify inference, adapter training, and export support independently. A checkpoint that loads for inference may require a different precision or execution backend for training.
 
 ## Language Models
 

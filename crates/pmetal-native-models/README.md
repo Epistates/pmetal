@@ -1,6 +1,6 @@
 # pmetal-native-models
 
-Compiled fast-path native LLM inference engines over [`pmetal-runtime`](../pmetal-runtime).
+Run compiled decoder graphs with packed model weights on Apple Silicon. The inference engines operate directly on [`pmetal-runtime`](../pmetal-runtime) arrays.
 
 ## Overview
 

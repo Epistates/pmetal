@@ -1,12 +1,12 @@
 # pmetal-trainer
 
-Training loops and optimization strategies for LLM fine-tuning.
+Orchestrate training runs from model and dataset resolution through optimization, metrics collection, and checkpoint recovery.
 
 ## Overview
 
-This crate provides the training infrastructure for PMetal, including various training methods, learning rate scheduling, checkpointing, and callback systems.
+Use `orchestrator::run_training` for the standard training pipeline. It resolves the model and dataset, applies the chat template and tokenizer, selects the GPU or Neural Engine execution path, and manages checkpoints and metrics. Use the training loop directly to customize optimization or attach callbacks.
 
-It sits near the top of the workspace: it trains the models `pmetal-lora` builds on the batches `pmetal-data` produces, and the `pmetal` CLI, the Python bindings and (through `pmetal-supervisor`) the TUI, GUI and MCP server all run their jobs through it. `orchestrator::run_training` is the one pipeline behind them: model and dataset resolution, tokenization and chat template detection, the ANE or GPU path, LoRA or QLoRA, checkpointing, metrics.
+The trainer consumes batches from `pmetal-data` and adapter models from `pmetal-lora`. The CLI and Python bindings use the trainer directly. The desktop app, terminal UI, and MCP server launch CLI jobs through `pmetal-supervisor`.
 
 ## Installation
 
